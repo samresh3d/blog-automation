@@ -1,4 +1,4 @@
-import { FormEvent, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useState } from "react";
 
 type StageName = "planner" | "writer" | "seo" | "strapi";
 
@@ -10,6 +10,7 @@ type StageEvent = {
   timestamp: string;
   data?: Record<string, unknown>;
   message?: string;
+  runId?: string;
 };
 
 type SseMessage = {
@@ -72,10 +73,36 @@ type GenerateResult = {
   payload: ArticlePayload;
   strapiResponse: unknown;
   published: boolean;
+  runId?: string;
 };
+
+interface ProgressSnapshot {
+  runId: string;
+  topic: string;
+  publish: boolean;
+  startedAt: string;
+  completedAt?: string;
+  success?: boolean;
+  error?: string;
+  articleId?: number | null;
+  slug?: string;
+  published?: boolean;
+  payload?: ArticlePayload;
+  strapiResponse?: unknown;
+  events: StageEvent[];
+}
 
 const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined) ??
   "http://localhost:4000";
+
+const createClientRunId = (): string => {
+  const globalCrypto = typeof crypto !== "undefined" ? crypto : null;
+  if (globalCrypto && typeof globalCrypto.randomUUID === "function") {
+    return globalCrypto.randomUUID();
+  }
+
+  return `run-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+};
 
 const isParagraph = (block: ContentBlock): block is ContentBlockParagraph =>
   block.__component === "story.paragraph" && typeof (block as any).text === "string";
@@ -94,6 +121,7 @@ function App() {
   const [publishError, setPublishError] = useState<string | null>(null);
   const [result, setResult] = useState<GenerateResult | null>(null);
   const [progressEvents, setProgressEvents] = useState<StageEvent[]>([]);
+  const [runId, setRunId] = useState<string | null>(null);
 
   const statusLabel = useMemo(() => {
     if (publishLoading) return "Publishing";
@@ -193,6 +221,8 @@ function App() {
     setError(null);
     setResult(null);
     setProgressEvents([]);
+    const clientRunId = createClientRunId();
+    setRunId(clientRunId);
 
     try {
       const response = await fetch(`${apiBaseUrl}/api/articles/generate`, {
@@ -201,14 +231,30 @@ function App() {
           "Content-Type": "application/json",
           Accept: "text/event-stream",
         },
-        body: JSON.stringify({ topic: topic.trim(), publish: autoPublish }),
+        body: JSON.stringify({
+          topic: topic.trim(),
+          publish: autoPublish,
+          runId: clientRunId,
+        }),
       });
 
       const contentType = response.headers.get("content-type") ?? "";
 
       if (!response.ok && !contentType.includes("text/event-stream")) {
-        const message = await response.text();
-        throw new Error(message || "Request failed");
+        const raw = await response.text();
+        let parsed: { error?: string; runId?: string } | null = null;
+
+        try {
+          parsed = JSON.parse(raw) as { error?: string; runId?: string };
+        } catch {
+          parsed = null;
+        }
+
+        if (parsed?.runId) {
+          setRunId(parsed.runId);
+        }
+
+        throw new Error(parsed?.error || raw || "Request failed");
       }
 
       if (contentType.includes("text/event-stream")) {
@@ -227,7 +273,9 @@ function App() {
           payload: data.payload,
           strapiResponse: data.strapiResponse,
           published: data.published,
+          runId: data.runId,
         });
+        setRunId(data.runId ?? clientRunId);
         if (Array.isArray(data.progress)) {
           setProgressEvents(data.progress);
         }
@@ -389,9 +437,24 @@ function App() {
   };
 
   const handleSseMessage = (message: SseMessage): boolean => {
+    if (message.event === "metadata") {
+      const info = message.data as { runId?: string } | null;
+      if (info?.runId) {
+        setRunId(info.runId);
+      }
+      return false;
+    }
+
     if (message.event === "stage") {
       const eventData = message.data as StageEvent;
       if (eventData?.stage && eventData?.status) {
+        console.debug(
+          `[SSE] Stage ${eventData.stage} -> ${eventData.status}`,
+          eventData.data ?? ""
+        );
+        if (eventData.runId && !runId) {
+          setRunId(eventData.runId);
+        }
         setProgressEvents((prev) => [...prev, eventData]);
       }
       return false;
@@ -403,6 +466,12 @@ function App() {
         success?: boolean;
       };
 
+      console.debug("[SSE] Complete event received", data);
+
+      if (data.runId) {
+        setRunId((prev) => prev ?? data.runId ?? null);
+      }
+
       if (data?.success && data.payload) {
         setResult({
           success: true,
@@ -411,13 +480,18 @@ function App() {
           payload: data.payload,
           strapiResponse: data.strapiResponse,
           published: Boolean(data.published),
+          runId: data.runId,
         });
       }
       return true;
     }
 
     if (message.event === "error") {
-      const errorData = message.data as { message?: string } | null;
+      const errorData = message.data as { message?: string; runId?: string } | null;
+      if (errorData?.runId) {
+        setRunId((prev) => prev ?? errorData.runId ?? null);
+      }
+      console.error("[SSE] Error event", errorData);
       setError(errorData?.message ?? "Failed to generate article");
       return true;
     }
@@ -431,6 +505,79 @@ function App() {
       handleSseMessage(parsed);
     }
   };
+
+  useEffect(() => {
+    if (!runId) {
+      return;
+    }
+
+    let cancelled = false;
+
+    const fetchSnapshot = async () => {
+      try {
+        const response = await fetch(
+          `${apiBaseUrl}/api/articles/progress/latest?t=${Date.now()}`,
+          {
+            headers: {
+              Accept: "application/json",
+            },
+            cache: "no-store",
+          }
+        );
+
+        if (!response.ok) {
+          return;
+        }
+
+        const snapshot = (await response.json()) as Partial<ProgressSnapshot> | null;
+
+        if (!snapshot || snapshot.runId !== runId || cancelled) {
+          return;
+        }
+
+        if (Array.isArray(snapshot.events)) {
+          setProgressEvents((prev) =>
+            snapshot.events.length > prev.length ? snapshot.events : prev
+          );
+        }
+
+        if (snapshot.success === false && snapshot.error) {
+          setError(snapshot.error);
+        }
+
+        if (snapshot.success && snapshot.payload) {
+          setResult((prev) =>
+            prev ?? {
+              success: true,
+              articleId: snapshot.articleId ?? null,
+              slug: snapshot.slug ?? "",
+              payload: snapshot.payload,
+              strapiResponse: snapshot.strapiResponse ?? null,
+              published: snapshot.published ?? false,
+              runId: snapshot.runId,
+            }
+          );
+        }
+      } catch (err) {
+        console.warn("[Progress] Failed to refresh snapshot", err);
+      }
+    };
+
+    if (loading) {
+      const interval = window.setInterval(fetchSnapshot, 2000);
+      fetchSnapshot();
+      return () => {
+        cancelled = true;
+        window.clearInterval(interval);
+      };
+    }
+
+    fetchSnapshot();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [runId, loading]);
 
   const renderPreview = () => {
     if (!result?.payload?.data) {

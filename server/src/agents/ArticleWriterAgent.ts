@@ -3,10 +3,17 @@ import { OllamaClient } from "../llm/OllamaClient";
 import { JsonRepairAgent } from "./JsonRepairAgent";
 import { ContentBlock } from "../types/StrapiArticle";
 import { logLlmTranscript } from "../utils/llmDebug";
+import { STRICT_JSON_SYSTEM_PROMPT } from "../utils/promptPresets";
+import {
+  RetryDumpContext,
+  writeStageExchange,
+  writeStageRetryDump,
+} from "../utils/agentRetryDump";
 
 interface ArticleWriterInput {
   topic: string;
   outline: string;
+  runId?: string;
 }
 
 interface WriterResponseItem {
@@ -36,6 +43,7 @@ export class ArticleWriterAgent
   async run(input: ArticleWriterInput): Promise<ArticleWriterOutput> {
     const topic = input.topic?.trim();
     const outline = input.outline?.trim();
+    const runId = input.runId?.trim();
 
     if (!topic) {
       throw new Error("ArticleWriterAgent requires a topic");
@@ -45,17 +53,60 @@ export class ArticleWriterAgent
       throw new Error("ArticleWriterAgent requires an outline");
     }
 
-    const prompt = this.buildPrompt(topic, outline);
-    let raw = await this.llm.generate(prompt, { format: "json" });
-    logLlmTranscript("writer:initial", prompt, raw);
+    const maxAttempts = 2;
+    let attempt = 0;
+    let raw = "";
+    let parseResult = { blocks: [] as ContentBlock[], fromJson: false };
 
-    let { blocks, fromJson } = this.parseBlocks(raw);
+    while (attempt < maxAttempts) {
+      const isRetry = attempt > 0;
+      const prompt = this.buildPrompt(topic, outline, isRetry);
+      const startedAt = Date.now();
+      raw = await this.llm.generate(prompt, {
+        system: STRICT_JSON_SYSTEM_PROMPT,
+        recoverTruncatedJson: true,
+        maxRecoverAttempts: 3,
+      });
+      const durationMs = Date.now() - startedAt;
+      logLlmTranscript(
+        isRetry ? `writer:retry-${attempt}` : "writer:initial",
+        prompt,
+        raw
+      );
+
+      await this.recordExchange(
+        attempt,
+        prompt,
+        raw,
+        { topic, runId },
+        isRetry,
+        durationMs
+      );
+
+      parseResult = this.parseBlocks(raw);
+
+      if (parseResult.fromJson) {
+        break;
+      }
+
+      const trimmed = raw.trim();
+      if (trimmed.length < 32 && attempt + 1 < maxAttempts) {
+        await this.logRetryRaw(attempt, raw, { topic, runId });
+        attempt += 1;
+        continue;
+      }
+
+      break;
+    }
+
+    let { blocks, fromJson } = parseResult;
     let usedRepair = false;
+    const trimmedRaw = raw.trim();
 
-    if (!fromJson && this.jsonRepair) {
+    if (!fromJson && this.jsonRepair && trimmedRaw) {
       try {
         const repaired = await this.jsonRepair.run({
-          raw,
+          raw: trimmedRaw,
           schema:
             '{"contentBlocks": [{"type": "paragraph" | "quote", "text": string, "author"?: string}]}',
           context: `Topic: ${topic}`,
@@ -82,24 +133,99 @@ export class ArticleWriterAgent
     };
   }
 
-  private buildPrompt(topic: string, outline: string): string {
-    return [
-      "You are a devotional article writer for Jagannath Tales.",
-      "Write warm, reverent narrative paragraphs that a broad audience can follow.",
-      "Focus on storytelling: show actions, emotions, dialogue, and sensory detail in past tense.",
-      "Respond strictly in JSON matching this schema:",
-      '{"contentBlocks": [{"type": "paragraph" | "quote", "text": string, "author"?: string}]}',
-      "Guidelines:",
-      "- Follow the outline order to craft 5 to 7 flowing story paragraphs (type=\"paragraph\").",
-      "- Bring the devotional figures to life with concrete scenes, brief dialogue, and inner reflections.",
-      "- Keep each paragraph between 3 and 6 sentences, avoiding bullet lists or exposition-only summaries.",
-      "- Weave devotional insight naturally through the events, showing Jagannath's intervention.",
-      "- Conclude with a short inspirational quote (type=\"quote\") credited to Samresh Pathak.",
+  private buildPrompt(topic: string, outline: string, isRetry = false): string {
+    const schemaExample =
+      '{"contentBlocks":[{"type":"paragraph","text":"string"},{"type":"quote","text":"string","author":"Samresh Pathak"}]}'
+        .replace(/\s+/g, " ");
+
+    const lines = [
+      "You are writing a devotional story article in the style of classic magazine essays about Lord Jagannath and His devotees.",
+      "Return a single JSON object matching this shape (or clearly labeled sections we can convert):",
+      schemaExample,
+      "Overall style:",
+      "- The article should feel like a timeless spiritual tale similar to traditional narratives about saints' experiences with Lord Jagannath (without copying any existing text).",
+      "- Focus on one main experience, incident, or miracle connected to the Topic and Outline.",
+      "- Blend vivid storytelling with gentle explanation of the deeper spiritual meaning.",
+      "- Use warm, simple English with occasional Indian devotional terms like 'darshan', 'prasadam', 'bhakta', 'mandir', 'Mahaprabhu', etc., where natural.",
+      "",
+      "Rules:",
+      "- Provide 5 to 7 items in contentBlocks (or equivalent paragraphs we can remap).",
+      "- All but one item should be \"type\": \"paragraph\" with 4–7 sentence devotional narration.",
+      "- Include exactly one \"type\": \"quote\" with \"author\": \"Samresh Pathak\" and one short inspirational sentence.",
+      "",
+      "Rules for narrative structure:",
+      "- The first 1–2 paragraph blocks should set the scene: time, place (for example Jagannath Puri, mandir, street, river, etc.), who the devotee is, and their inner struggle or longing.",
+      "- The middle paragraph blocks should narrate the key experience or turning point in detail: what the devotee saw, felt, heard, and understood, step by step.",
+      "- The last paragraph block(s) should connect the incident to a universal lesson for the reader about faith, surrender, and Lord Jagannath's compassion or omnipresence.",
+      "- Keep the story in past tense and third person (he/she/they), but you may address the reader directly in the closing reflections.",
+      "- Respect cultural context and do not use sarcasm, dark humor or disrespectful tone.",
+      "",
+      "Important constraints:",
+      "- Keep the response as pure JSON when possible; if that is difficult, provide clearly separated paragraphs we can transform.",
+      "- Do not add extra top-level fields beyond contentBlocks.",
+      "",
       `Topic: ${topic}`,
-      "Outline:",
+      "Outline to follow, use it as the backbone of the story:",
       outline,
-    ].join("\n");
+    ];
+
+    if (isRetry) {
+      lines.push(
+        "",
+        "Reminder: The previous response did not contain usable content. Provide full paragraphs (ideally JSON) so we can convert them."
+      );
+    }
+
+    return lines.join("\n");
   }
+
+  private async logRetryRaw(
+    attempt: number,
+    raw: string,
+    context: RetryDumpContext
+  ): Promise<void> {
+    try {
+      const filePath = await writeStageRetryDump("writer", attempt, raw, context);
+      console.warn(
+        `[ArticleWriterAgent] retrying after attempt ${attempt + 1}; raw response stored at ${filePath}`
+      );
+    } catch (error) {
+      console.warn(
+        `[ArticleWriterAgent] retrying after attempt ${attempt + 1}; failed to store raw response`,
+        error
+      );
+    }
+  }
+
+  private async recordExchange(
+    attempt: number,
+    prompt: string,
+    response: string,
+    context: RetryDumpContext,
+    retry: boolean,
+    durationMs: number
+  ): Promise<void> {
+    try {
+      const filePath = await writeStageExchange(
+        "writer",
+        attempt,
+        prompt,
+        response,
+        retry,
+        durationMs,
+        context
+      );
+      console.log(
+        `[ArticleWriterAgent] saved LLM exchange for attempt ${attempt + 1} at ${filePath}`
+      );
+    } catch (error) {
+      console.warn(
+        `[ArticleWriterAgent] failed to store LLM exchange for attempt ${attempt + 1}`,
+        error
+      );
+    }
+  }
+
 
   private parseBlocks(raw: string): {
     blocks: ContentBlock[];
@@ -122,6 +248,15 @@ export class ArticleWriterAgent
       };
 
       if (!parsed.contentBlocks || !Array.isArray(parsed.contentBlocks)) {
+        const partialBlocks = this.tryParsePartialContentBlocks(jsonCandidate);
+
+        if (partialBlocks.length > 0) {
+          return {
+            blocks: this.ensureQuote(partialBlocks),
+            fromJson: false,
+          };
+        }
+
         return {
           blocks: this.ensureQuote([...fallbackParagraphs]),
           fromJson: false,
@@ -145,6 +280,16 @@ export class ArticleWriterAgent
       };
     } catch (error) {
       console.warn("Failed to parse writer output", error);
+
+      const partialBlocks = this.tryParsePartialContentBlocks(jsonCandidate);
+
+      if (partialBlocks.length > 0) {
+        return {
+          blocks: this.ensureQuote(partialBlocks),
+          fromJson: false,
+        };
+      }
+
       return {
         blocks: this.ensureQuote([...fallbackParagraphs]),
         fromJson: false,
@@ -188,21 +333,128 @@ export class ArticleWriterAgent
     return raw
       .split(/\n{2,}/)
       .map((section) => section.trim())
-      .filter((section) => section.length > 0)
+      .filter((section) => section.length > 0 && !section.startsWith("{\"contentBlocks\""))
       .map<ContentBlock>((paragraph) => ({
         __component: "story.paragraph",
         text: paragraph,
       }));
   }
 
+  private tryParsePartialContentBlocks(jsonCandidate: string): ContentBlock[] {
+    const arrayStart = jsonCandidate.indexOf("[");
+
+    if (arrayStart === -1) {
+      return [];
+    }
+
+    const content = jsonCandidate.slice(arrayStart + 1);
+    const items: ContentBlock[] = [];
+    let buffer = "";
+    let depth = 0;
+    let inString = false;
+    let escape = false;
+
+    for (let index = 0; index < content.length; index += 1) {
+      const char = content[index];
+
+      if (inString) {
+        buffer += char;
+
+        if (escape) {
+          escape = false;
+          continue;
+        }
+
+        if (char === "\\") {
+          escape = true;
+          continue;
+        }
+
+        if (char === "\"") {
+          inString = false;
+        }
+
+        continue;
+      }
+
+      if (char === "\"") {
+        inString = true;
+        buffer += char;
+        continue;
+      }
+
+      if (char === "{") {
+        depth += 1;
+        buffer += char;
+        continue;
+      }
+
+      if (char === "}") {
+        if (depth > 0) {
+          depth -= 1;
+          buffer += char;
+
+          if (depth === 0) {
+            const candidate = buffer.trim();
+
+            if (candidate) {
+              try {
+                const parsedItem = JSON.parse(candidate) as WriterResponseItem;
+                const block = this.mapToContentBlock(parsedItem);
+
+                if (block) {
+                  items.push(block);
+                }
+              } catch {
+                // Ignore malformed partial item
+              }
+            }
+
+            buffer = "";
+          }
+        }
+
+        continue;
+      }
+
+      if (char === "]" && depth === 0) {
+        break;
+      }
+
+      if (char === "," && depth === 0) {
+        buffer = "";
+        continue;
+      }
+
+      if (depth > 0) {
+        buffer += char;
+      }
+    }
+
+    return items;
+  }
+
   private ensureQuote(blocks: ContentBlock[]): ContentBlock[] {
-    const hasQuote = blocks.some(
+    const result = [...blocks];
+
+    const hasParagraph = result.some(
+      (block) => block.__component === "story.paragraph"
+    );
+
+    if (!hasParagraph) {
+      result.unshift({
+        __component: "story.paragraph",
+        text: "This devotional story will be completed after manual review.",
+      });
+    }
+
+    const hasQuote = result.some(
       (block) => block.__component === "story.quote"
     );
 
     if (!hasQuote) {
       return [
-        ...blocks,
+        ...result,
         {
           __component: "story.quote",
           text: "Faith transforms adversity into grace.",
@@ -211,7 +463,7 @@ export class ArticleWriterAgent
       ];
     }
 
-    return blocks.map((block) => {
+    return result.map((block) => {
       if (block.__component === "story.quote") {
         return {
           __component: "story.quote",

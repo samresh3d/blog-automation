@@ -21,3 +21,5 @@ Thumbs.db
 # Misc
 *.tsbuildinfo
 *.log
+data/progress/
+data/agent-dumps/

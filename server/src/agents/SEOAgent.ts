@@ -3,10 +3,17 @@ import { OllamaClient } from "../llm/OllamaClient";
 import { JsonRepairAgent } from "./JsonRepairAgent";
 import { Seo } from "../types/StrapiArticle";
 import { logLlmTranscript } from "../utils/llmDebug";
+import { STRICT_JSON_SYSTEM_PROMPT } from "../utils/promptPresets";
+import {
+  RetryDumpContext,
+  writeStageExchange,
+  writeStageRetryDump,
+} from "../utils/agentRetryDump";
 
 interface SEOAgentInput {
   topic: string;
   outline: string;
+  runId?: string;
 }
 
 interface SEOAgentOutput {
@@ -38,6 +45,7 @@ export class SEOAgent implements Agent<SEOAgentInput, SEOAgentOutput> {
   async run(input: SEOAgentInput): Promise<SEOAgentOutput> {
     const topic = input.topic?.trim();
     const outline = input.outline?.trim();
+    const runId = input.runId?.trim();
 
     if (!topic) {
       throw new Error("SEOAgent requires a topic");
@@ -47,17 +55,60 @@ export class SEOAgent implements Agent<SEOAgentInput, SEOAgentOutput> {
       throw new Error("SEOAgent requires an outline");
     }
 
-    const prompt = this.buildPrompt(topic, outline);
-    let raw = await this.llm.generate(prompt, { format: "json" });
-    logLlmTranscript("seo:initial", prompt, raw);
+    const maxAttempts = 2;
+    let attempt = 0;
+    let raw = "";
+    let parseResult = { data: {} as SEOResponseShape, fromJson: false };
 
-    let { data: parsed, fromJson } = this.parseResponse(raw);
+    while (attempt < maxAttempts) {
+      const isRetry = attempt > 0;
+      const prompt = this.buildPrompt(topic, outline, isRetry);
+      const startedAt = Date.now();
+      raw = await this.llm.generate(prompt, {
+        system: STRICT_JSON_SYSTEM_PROMPT,
+        recoverTruncatedJson: true,
+        maxRecoverAttempts: 3,
+      });
+      const durationMs = Date.now() - startedAt;
+      logLlmTranscript(
+        isRetry ? `seo:retry-${attempt}` : "seo:initial",
+        prompt,
+        raw
+      );
+
+      await this.recordExchange(
+        attempt,
+        prompt,
+        raw,
+        { topic, runId },
+        isRetry,
+        durationMs
+      );
+
+      parseResult = this.parseResponse(raw);
+
+      if (parseResult.fromJson) {
+        break;
+      }
+
+      const trimmed = raw.trim();
+      if (trimmed.length < 32 && attempt + 1 < maxAttempts) {
+        await this.logRetryRaw(attempt, raw, { topic, runId });
+        attempt += 1;
+        continue;
+      }
+
+      break;
+    }
+
+    let { data: parsed, fromJson } = parseResult;
     let usedRepair = false;
+    const trimmedRaw = raw.trim();
 
-    if (!fromJson && this.jsonRepair) {
+    if (!fromJson && this.jsonRepair && trimmedRaw) {
       try {
         const repaired = await this.jsonRepair.run({
-          raw,
+          raw: trimmedRaw,
           schema:
             '{"slug": string, "description": string, "metaTitle": string, "metaDescription": string, "keywords": string, "canonicalURL": string | null}',
           context: `Topic: ${topic}`,
@@ -96,22 +147,82 @@ export class SEOAgent implements Agent<SEOAgentInput, SEOAgentOutput> {
     };
   }
 
-  private buildPrompt(topic: string, outline: string): string {
-    return [
-      "You are an SEO strategist for a Strapi-backed devotional site.",
-      "Generate metadata optimized for discoverability while staying respectful.",
-      "Respond strictly in JSON with this schema:",
-      '{"slug": string, "description": string, "metaTitle": string, "metaDescription": string, "keywords": string, "canonicalURL": string | null}',
-      "Requirements:",
-      "- Create a concise slug in kebab-case (lowercase, hyphen separated).",
-      "- Keep description to 1-2 sentences (<= 160 characters preferred).",
-      "- Meta title <= 60 characters if possible.",
-      "- Provide comma-separated keywords (3-8 phrases).",
-      "- Use canonicalURL: null unless a specific canonical is obvious.",
+  private buildPrompt(topic: string, outline: string, isRetry = false): string {
+    const schemaExample =
+      '{"slug":"string","description":"string","metaTitle":"string","metaDescription":"string","keywords":"string","canonicalURL":null}'
+        .replace(/\s+/g, " ");
+
+    const lines = [
+      "Return a single JSON object matching this shape (or clearly listed fields we can convert):",
+      schemaExample,
+      "Rules:",
+      "- slug: concise lowercase kebab-case without diacritics.",
+      "- description: 1-2 sentences, maximum 160 characters, devotional tone.",
+      "- metaTitle: <= 60 characters, compelling and respectful.",
+      "- metaDescription: expand on description with <= 155 characters when possible.",
+      "- keywords: comma-separated list of 3-8 relevant phrases.",
+      "- canonicalURL: use null unless a specific canonical link is obvious.",
+      "- Keep the response as pure JSON when possible; if not, list the fields clearly so we can repair them.",
       `Topic: ${topic}`,
       "Outline summary:",
       outline,
-    ].join("\n");
+    ];
+
+    if (isRetry) {
+      lines.push(
+        "",
+        "Reminder: The previous response was unusable. Provide all SEO fields (preferably JSON) so they can be converted."
+      );
+    }
+
+    return lines.join("\n");
+  }
+
+  private async logRetryRaw(
+    attempt: number,
+    raw: string,
+    context: RetryDumpContext
+  ): Promise<void> {
+    try {
+      const filePath = await writeStageRetryDump("seo", attempt, raw, context);
+      console.warn(
+        `[SEOAgent] retrying after attempt ${attempt + 1}; raw response stored at ${filePath}`
+      );
+    } catch (error) {
+      console.warn(
+        `[SEOAgent] retrying after attempt ${attempt + 1}; failed to store raw response`,
+        error
+      );
+    }
+  }
+
+  private async recordExchange(
+    attempt: number,
+    prompt: string,
+    response: string,
+    context: RetryDumpContext,
+    retry: boolean,
+    durationMs: number
+  ): Promise<void> {
+    try {
+      const filePath = await writeStageExchange(
+        "seo",
+        attempt,
+        prompt,
+        response,
+        retry,
+        durationMs,
+        context
+      );
+      console.log(
+        `[SEOAgent] saved LLM exchange for attempt ${attempt + 1} at ${filePath}`
+      );
+    } catch (error) {
+      console.warn(
+        `[SEOAgent] failed to store LLM exchange for attempt ${attempt + 1}`,
+        error
+      );
+    }
   }
 
   private parseResponse(raw: string): {

@@ -15,6 +15,7 @@ interface CrewResult {
 
 interface CrewRunOptions {
   publish?: boolean;
+  runId?: string;
 }
 
 export type ProgressStage = "planner" | "writer" | "seo" | "strapi";
@@ -133,13 +134,16 @@ interface SEOAgentOutput {
 
 export class ArticleCrew {
   constructor(
-    private readonly topicPlanner: Agent<{ topic: string }, TopicPlannerOutput>,
+    private readonly topicPlanner: Agent<
+      { topic: string; runId?: string },
+      TopicPlannerOutput
+    >,
     private readonly articleWriter: Agent<
-      { topic: string; outline: string },
+      { topic: string; outline: string; runId?: string },
       ArticleWriterOutput
     >,
     private readonly seoAgent: Agent<
-      { topic: string; outline: string },
+      { topic: string; outline: string; runId?: string },
       SEOAgentOutput
     >,
     private readonly strapiClient: StrapiClient
@@ -157,12 +161,14 @@ export class ArticleCrew {
     }
 
     const publish = options.publish ?? false;
+    const runId = options.runId?.trim();
 
     const plannerResult = await this.executeStage(
       "planner",
       () =>
         this.topicPlanner.run({
           topic: normalizedTopic,
+          runId,
         }),
       reporter,
       (result) => ({
@@ -180,6 +186,7 @@ export class ArticleCrew {
         this.articleWriter.run({
           topic: normalizedTopic,
           outline: plannerResult.outline,
+          runId,
         }),
       reporter,
       (result) => ({
@@ -199,6 +206,7 @@ export class ArticleCrew {
         this.seoAgent.run({
           topic: normalizedTopic,
           outline: plannerResult.outline,
+          runId,
         }),
       reporter,
       (result) => ({
@@ -263,6 +271,8 @@ export class ArticleCrew {
     reporter?: ProgressReporter,
     toData?: (result: T) => Record<string, unknown>
   ): Promise<T> {
+    const startedAt = Date.now();
+    console.log(`[Crew] Stage ${stage} started`);
     reporter?.({ stage, status: "started" });
 
     try {
@@ -272,8 +282,15 @@ export class ArticleCrew {
 
       if (data !== undefined) {
         reporter?.({ stage, status: "completed", data });
+        console.log(
+          `[Crew] Stage ${stage} completed in ${Date.now() - startedAt}ms`,
+          data
+        );
       } else {
         reporter?.({ stage, status: "completed" });
+        console.log(
+          `[Crew] Stage ${stage} completed in ${Date.now() - startedAt}ms`
+        );
       }
 
       return result;
@@ -283,6 +300,7 @@ export class ArticleCrew {
         status: "error",
         message: error instanceof Error ? error.message : "Unknown error",
       });
+      console.error(`[Crew] Stage ${stage} failed`, error);
 
       throw error;
     }

@@ -1,6 +1,8 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
+import { randomUUID } from "crypto";
+import { resolve } from "path";
 
 import { OllamaClient } from "./llm/OllamaClient";
 import { StrapiClient } from "./strapi/StrapiClient";
@@ -12,8 +14,15 @@ import {
   ArticleCrew,
   ProgressUpdate,
 } from "./workflow/ArticleCrew";
+import {
+  ProgressRecorder,
+  RecordedStageEvent,
+} from "./utils/ProgressRecorder";
+import { resetRunData } from "./utils/dataCleanup";
 
 const app = express();
+
+const progressDir = resolve(__dirname, "..", "..", "data", "progress");
 
 app.use(cors());
 app.use(express.json());
@@ -34,6 +43,17 @@ app.post("/api/articles/generate", async (req, res) => {
     });
   }
 
+  const runIdCandidate = (req.body?.runId as string | undefined)?.trim();
+  const runId = runIdCandidate && runIdCandidate.length > 0
+    ? runIdCandidate
+    : randomUUID();
+  const startedAt = new Date().toISOString();
+
+  console.log(
+    `[API] /api/articles/generate received` +
+      ` topic="${topic}" publish=${publish} runId=${runId}`
+  );
+
   const ollamaClient = new OllamaClient();
   const strapiClient = new StrapiClient();
 
@@ -49,8 +69,51 @@ app.post("/api/articles/generate", async (req, res) => {
     strapiClient
   );
 
+  try {
+    await resetRunData();
+  } catch (error) {
+    console.warn("Failed to reset data directories", error);
+  }
+
+  const recorder = await (async () => {
+    try {
+      return await ProgressRecorder.create({
+        dir: progressDir,
+        runId,
+        topic,
+        publish,
+        startedAt,
+      });
+    } catch (error) {
+      console.error("Failed to initialise progress recorder", error);
+      res.status(500).json({
+        success: false,
+        error: "Unable to initialise progress tracking",
+      });
+      return null;
+    }
+  })();
+
+  if (!recorder) {
+    return;
+  }
+
   const acceptHeader = req.headers.accept ?? "";
   const wantsStream = acceptHeader.includes("text/event-stream");
+
+  console.log(
+    `[API] Using ${wantsStream ? "SSE" : "JSON"} response for topic="${topic}"`
+  );
+
+  const recordEvent = (update: ProgressUpdate): RecordedStageEvent => {
+    const event: RecordedStageEvent = {
+      ...update,
+      timestamp: new Date().toISOString(),
+      runId,
+    };
+    recorder.record(event);
+    return event;
+  };
 
   if (wantsStream) {
     res.setHeader("Content-Type", "text/event-stream");
@@ -61,13 +124,27 @@ app.post("/api/articles/generate", async (req, res) => {
     const sendEvent = (event: string, data: unknown) => {
       res.write(`event: ${event}\n`);
       res.write(`data: ${JSON.stringify(data)}\n\n`);
+      if (event === "stage") {
+        const payload = data as ProgressUpdate & { timestamp?: string };
+        console.log(
+          `[API] Stage event ${payload.stage} -> ${payload.status}`,
+          payload.data ?? ""
+        );
+      } else {
+        console.log(`[API] Event ${event} dispatched`);
+      }
     };
 
+    sendEvent("metadata", {
+      runId,
+      topic,
+      publish,
+      startedAt,
+    });
+
     const reporter = (update: ProgressUpdate) => {
-      sendEvent("stage", {
-        ...update,
-        timestamp: new Date().toISOString(),
-      });
+      const event = recordEvent(update);
+      sendEvent("stage", { ...event, runId });
     };
 
     const onError = (error: unknown) => {
@@ -76,6 +153,12 @@ app.post("/api/articles/generate", async (req, res) => {
       sendEvent("error", {
         message,
         timestamp: new Date().toISOString(),
+        runId,
+      });
+      console.error("[API] Generation failed", error);
+      void recorder.finalize({
+        success: false,
+        error: message,
       });
       res.end();
     };
@@ -86,11 +169,13 @@ app.post("/api/articles/generate", async (req, res) => {
       }
     });
 
-    try {
-      const { created, payload, published } = await crew.run(topic, reporter, {
-        publish,
-      });
+      try {
+        const { created, payload, published } = await crew.run(topic, reporter, {
+          publish,
+          runId,
+        });
       const articleId = (created as any)?.data?.id ?? null;
+      const completedAt = new Date().toISOString();
 
       sendEvent("complete", {
         success: true,
@@ -100,6 +185,21 @@ app.post("/api/articles/generate", async (req, res) => {
         strapiResponse: created,
         payload,
         timestamp: new Date().toISOString(),
+        runId,
+      });
+
+      console.log(
+        `[API] Generation completed for topic="${topic}" slug=${payload.data.slug}`
+      );
+
+      await recorder.finalize({
+        success: true,
+        articleId,
+        slug: payload.data.slug,
+        published,
+        payload,
+        strapiResponse: created,
+        completedAt,
       });
 
       res.end();
@@ -112,17 +212,37 @@ app.post("/api/articles/generate", async (req, res) => {
   }
 
   try {
-    const updates: Array<ProgressUpdate & { timestamp: string }> = [];
+    const updates: RecordedStageEvent[] = [];
 
     const { created, payload, published } = await crew.run(
       topic,
       (update) => {
-      updates.push({ ...update, timestamp: new Date().toISOString() });
+        const event = recordEvent(update);
+        updates.push(event);
+        console.log(
+          `[API] Stage event ${update.stage} -> ${update.status}`,
+          update.data ?? ""
+        );
       },
-      { publish }
+        { publish, runId }
     );
 
     const articleId = (created as any)?.data?.id ?? null;
+    const completedAt = new Date().toISOString();
+
+    console.log(
+      `[API] Generation completed for topic="${topic}" slug=${payload.data.slug}`
+    );
+
+    await recorder.finalize({
+      success: true,
+      articleId,
+      slug: payload.data.slug,
+      published,
+      payload,
+      strapiResponse: created,
+      completedAt,
+    });
 
     return res.json({
       success: true,
@@ -132,20 +252,31 @@ app.post("/api/articles/generate", async (req, res) => {
       strapiResponse: created,
       payload,
       progress: updates,
+      runId,
     });
   } catch (error) {
     console.error("Failed to generate article", error);
 
+    const message =
+      error instanceof Error ? error.message : "Unexpected server error";
+
+    await recorder.finalize({
+      success: false,
+      error: message,
+    });
+
     return res.status(500).json({
       success: false,
-      error:
-        error instanceof Error ? error.message : "Unexpected server error",
+      error: message,
+      runId,
     });
   }
 });
 
 app.post("/api/articles/publish", async (req, res) => {
   const payload = req.body?.payload ?? req.body;
+
+  console.log("[API] /api/articles/publish received");
 
   if (!payload || typeof payload !== "object" || !("data" in payload)) {
     return res.status(400).json({
@@ -160,6 +291,8 @@ app.post("/api/articles/publish", async (req, res) => {
     const response = await strapiClient.createArticle(payload);
     const articleId = (response as any)?.data?.id ?? null;
 
+    console.log(`[API] Publish completed articleId=${articleId ?? "unknown"}`);
+
     return res.json({
       success: true,
       articleId,
@@ -172,6 +305,27 @@ app.post("/api/articles/publish", async (req, res) => {
       success: false,
       error:
         error instanceof Error ? error.message : "Unexpected server error",
+    });
+  }
+});
+
+app.get("/api/articles/progress/latest", async (_req, res) => {
+  try {
+    const snapshot = await ProgressRecorder.readLatest(progressDir);
+
+    if (!snapshot) {
+      res.setHeader("Cache-Control", "no-store");
+      return res.json({
+        events: [],
+      });
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+    return res.json(snapshot);
+  } catch (error) {
+    console.error("Failed to read progress snapshot", error);
+    return res.status(500).json({
+      error: "Unable to read progress snapshot",
     });
   }
 });

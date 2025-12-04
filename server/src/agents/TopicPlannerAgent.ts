@@ -2,9 +2,16 @@ import { Agent } from "./Agent";
 import { OllamaClient } from "../llm/OllamaClient";
 import { JsonRepairAgent } from "./JsonRepairAgent";
 import { logLlmTranscript } from "../utils/llmDebug";
+import { STRICT_JSON_SYSTEM_PROMPT } from "../utils/promptPresets";
+import {
+  RetryDumpContext,
+  writeStageExchange,
+  writeStageRetryDump,
+} from "../utils/agentRetryDump";
 
 interface TopicPlannerInput {
   topic: string;
+  runId?: string;
 }
 
 interface OutlineSection {
@@ -39,23 +46,66 @@ export class TopicPlannerAgent
 
   async run(input: TopicPlannerInput): Promise<TopicPlannerOutput> {
     const topic = input.topic?.trim();
+    const runId = input.runId?.trim();
 
     if (!topic) {
       throw new Error("TopicPlannerAgent requires a topic");
     }
 
-    const prompt = this.buildPrompt(topic);
-    let raw = await this.llm.generate(prompt, { format: "json" });
-    logLlmTranscript("planner:initial", prompt, raw);
+    const maxAttempts = 2;
+    let attempt = 0;
+    let raw = "";
+    let plan: OutlinePlan | null = null;
+
+    while (attempt < maxAttempts) {
+      const isRetry = attempt > 0;
+      const prompt = this.buildPrompt(topic, isRetry);
+      const startedAt = Date.now();
+      raw = await this.llm.generate(prompt, {
+        system: STRICT_JSON_SYSTEM_PROMPT,
+        recoverTruncatedJson: true,
+        maxRecoverAttempts: 3,
+      });
+      const durationMs = Date.now() - startedAt;
+      logLlmTranscript(
+        isRetry ? `planner:retry-${attempt}` : "planner:initial",
+        prompt,
+        raw
+      );
+
+      await this.recordExchange(
+        attempt,
+        prompt,
+        raw,
+        { topic, runId },
+        isRetry,
+        durationMs
+      );
+
+      plan = this.parsePlan(raw);
+
+      if (plan) {
+        break;
+      }
+
+      const trimmed = raw.trim();
+      if (trimmed.length < 32 && attempt + 1 < maxAttempts) {
+        await this.logRetryRaw(attempt, raw, { topic, runId });
+        attempt += 1;
+        continue;
+      }
+
+      break;
+    }
 
     let usedRepair = false;
 
-    let plan = this.parsePlan(raw);
+    const trimmedRaw = raw.trim();
 
-    if (!plan && this.jsonRepair) {
+    if (!plan && this.jsonRepair && trimmedRaw) {
       try {
         const repaired = await this.jsonRepair.run({
-          raw,
+          raw: trimmedRaw,
           schema:
             '{"synopsis": string, "sections": [{"heading": string, "summary": string, "bullets": string[]}]}',
           context: `Topic: ${topic}`,
@@ -86,20 +136,97 @@ export class TopicPlannerAgent
     };
   }
 
-  private buildPrompt(topic: string): string {
-    return [
-      "You are a planner for devotional and mythology articles.",
-      "Create a concise outline that can guide an article writer.",
-      "Respond strictly in JSON matching this schema:",
-      '{"synopsis": string, "sections": [{"heading": string, "summary": string, "bullets": string[]}]}',
-      "Guidelines:",
-      "- Prefer 5 to 7 sections.",
-      "- Focus on narrative flow, devotion, key teachings, and contemporary relevance.",
-      "- Keep bullet points short; avoid markdown or numbering.",
-      "- Use culturally sensitive and respectful language.",
-      `Topic: ${topic}`,
-    ].join("\n");
+  private async logRetryRaw(
+    attempt: number,
+    raw: string,
+    context: RetryDumpContext
+  ): Promise<void> {
+    try {
+      const filePath = await writeStageRetryDump("planner", attempt, raw, context);
+      console.warn(
+        `[TopicPlannerAgent] retrying after attempt ${attempt + 1}; raw response stored at ${filePath}`
+      );
+    } catch (error) {
+      console.warn(
+        `[TopicPlannerAgent] retrying after attempt ${attempt + 1}; failed to store raw response`,
+        error
+      );
+    }
   }
+
+  private async recordExchange(
+    attempt: number,
+    prompt: string,
+    response: string,
+    context: RetryDumpContext,
+    retry: boolean,
+    durationMs: number
+  ): Promise<void> {
+    try {
+      const filePath = await writeStageExchange(
+        "planner",
+        attempt,
+        prompt,
+        response,
+        retry,
+        durationMs,
+        context
+      );
+      console.log(
+        `[TopicPlannerAgent] saved LLM exchange for attempt ${attempt + 1} at ${filePath}`
+      );
+    } catch (error) {
+      console.warn(
+        `[TopicPlannerAgent] failed to store LLM exchange for attempt ${attempt + 1}`,
+        error
+      );
+    }
+  }
+  private buildPrompt(topic: string, isRetry = false): string {
+    const schemaExample =
+      '{"synopsis":"string","sections":[{"heading":"string","summary":"string","bullets":["string", "string"]}]}'
+        .replace(/\s+/g, " ");
+
+    const lines = [
+      "You are an expert devotional content planner.",
+      "You expand a single topic into a structured outline for a long-form spiritual story article, similar in feel to classic magazine-style tales about saints and devotees (for example, narratives of experiences with Lord Jagannath), without copying any existing text.",
+      "",
+      "Return a single JSON object that matches this exact shape (or clearly labeled sections we can convert):",
+      schemaExample,
+      "",
+      "Guidelines:",
+      "- Provide 5 to 7 sections in the sections array.",
+      "- Each section must include non-empty heading, summary, and an array of 2–4 short bullet strings.",
+      "- Avoid numbering, markdown, or additional commentary within the strings.",
+      "- Keep the response as pure JSON when possible; if that is not feasible, output the information in a clearly structured format we can repair.",
+      "",
+      "Rules for content and style:",
+      "- Use culturally sensitive, devotional language and ensure a clear narrative flow from beginning to end.",
+      "- The synopsis should describe the overall spiritual journey or core incident in 2–4 sentences.",
+      "- Section headings should be short, evocative, and story-like (e.g., 'Whispers at the Temple Gate', 'The Night of Doubt', 'Grace on the Pilgrim’s Path').",
+      "- Section summaries should explain what happens in that part of the story: the setting, emotional state, and key spiritual movement.",
+      "- Bullets should act like scene beats or focus points (e.g., key moments, inner conflicts, symbols, dialogues, or miracles), not generic advice.",
+      "- Avoid explicit numbering in headings, summaries, or bullets (no '1)', '2)', 'Step 1', etc.).",
+      "- Maintain contemporary relevance by occasionally linking the section’s idea to modern devotees, festivals, or practical faith.",
+      "",
+      "Suggested narrative flow (you may adapt to the Topic):",
+      "- Early sections: background, setting, introduction of the devotee or main figure, and their longing or conflict.",
+      "- Middle sections: the central experience, trial of faith, darshan, or turning point where divine grace becomes evident.",
+      "- Later sections: inner transformation, spiritual lessons, and how this story speaks to present-day seekers.",
+      "",
+      `Topic to outline: ${topic}`,
+    ];
+
+    if (isRetry) {
+      lines.push(
+        "",
+        "Reminder: The previous response was empty or malformed. Provide the complete outline in JSON if possible, otherwise write cleanly structured text so it can be repaired."
+      );
+    }
+
+    return lines.join("\n");
+  }
+
 
   private parsePlan(raw: string): OutlinePlan | null {
     const jsonCandidate = this.extractJson(raw);

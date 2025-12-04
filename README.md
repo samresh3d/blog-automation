@@ -5,7 +5,7 @@ Full-stack TypeScript project that lets you generate devotional articles with a 
 ## Prerequisites
 
 - Node.js 18+ installed locally
-- [Ollama](https://ollama.com/) installed with the `gemma3:4b` model pulled (`ollama pull gemma3:4b`)
+- [Ollama](https://ollama.com/) installed with the `gpt-oss:20b` model pulled (`ollama pull gpt-oss:20b`)
 - Strapi API token with permission to create `pages-articles`
 
 ## Getting Started
@@ -57,7 +57,7 @@ Vite serves the app on `http://localhost:5173` by default.
 
 ## Development Notes
 
-- Backend is an Express + TypeScript service using Ollama (Gemma 3) and Strapi REST APIs.
+- Backend is an Express + TypeScript service using Ollama (GPT-OSS 20B) and Strapi REST APIs.
 - Frontend is a Vite + React + TypeScript SPA consuming the backend endpoint.
 - Update `.env` files to target different services or ports without changing code.
 - A JSON repair micro-agent hardens the workflow against truncated or malformed LLM outputs when token limits are tight.

@@ -1,6 +1,7 @@
 import { Agent } from "./Agent";
 import { OllamaClient, GenerateConfig } from "../llm/OllamaClient";
 import { logLlmTranscript } from "../utils/llmDebug";
+import { STRICT_JSON_SYSTEM_PROMPT } from "../utils/promptPresets";
 
 export interface JsonRepairInput {
   raw: string;
@@ -79,8 +80,10 @@ export class JsonRepairAgent
   private buildConfig(): GenerateConfig {
     return {
       format: "json",
+      system: STRICT_JSON_SYSTEM_PROMPT,
       options: {
         temperature: 0.1,
+        num_predict: 1024,
       },
     };
   }
