@@ -1,6 +1,7 @@
 import { promises as fs } from "fs";
 import { join } from "path";
 import { ProgressUpdate } from "../workflow/ArticleCrew";
+import { LengthPreset } from "../types/LengthPreset";
 
 export interface RecordedStageEvent extends ProgressUpdate {
   timestamp: string;
@@ -12,6 +13,7 @@ export interface ProgressSnapshot {
   topic: string;
   publish: boolean;
   startedAt: string;
+  lengthPreset?: LengthPreset;
   completedAt?: string;
   success?: boolean;
   error?: string;
@@ -29,6 +31,7 @@ interface ProgressRecorderOptions {
   topic: string;
   publish: boolean;
   startedAt: string;
+  lengthPreset?: LengthPreset;
 }
 
 export class ProgressRecorder {
@@ -51,6 +54,7 @@ export class ProgressRecorder {
       topic: options.topic,
       publish: options.publish,
       startedAt: options.startedAt,
+      lengthPreset: options.lengthPreset,
       events: [],
     };
 

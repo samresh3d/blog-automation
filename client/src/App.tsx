@@ -76,6 +76,8 @@ type GenerateResult = {
   runId?: string;
 };
 
+type LengthPreset = "short" | "medium" | "detailed";
+
 interface ProgressSnapshot {
   runId: string;
   topic: string;
@@ -90,6 +92,7 @@ interface ProgressSnapshot {
   payload?: ArticlePayload;
   strapiResponse?: unknown;
   events: StageEvent[];
+  lengthPreset?: LengthPreset;
 }
 
 const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined) ??
@@ -115,6 +118,7 @@ function App() {
     "Prahlada and Narasimha: Faith and Protection"
   );
   const [autoPublish, setAutoPublish] = useState(false);
+  const [lengthPreset, setLengthPreset] = useState<LengthPreset>("medium");
   const [loading, setLoading] = useState(false);
   const [publishLoading, setPublishLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -179,6 +183,27 @@ function App() {
     error: "Error",
   };
 
+  const lengthOptions = useMemo(
+    () => [
+      {
+        value: "short" as LengthPreset,
+        label: "Short",
+        helper: "4–6 paragraphs",
+      },
+      {
+        value: "medium" as LengthPreset,
+        label: "Medium",
+        helper: "8–10 paragraphs",
+      },
+      {
+        value: "detailed" as LengthPreset,
+        label: "Detailed",
+        helper: "12–16 paragraphs",
+      },
+    ],
+    []
+  );
+
   const formatDataKey = (key: string) =>
     key
       .replace(/([A-Z])/g, " $1")
@@ -235,6 +260,7 @@ function App() {
           topic: topic.trim(),
           publish: autoPublish,
           runId: clientRunId,
+          lengthPreset,
         }),
       });
 
@@ -669,6 +695,23 @@ function App() {
         />
 
         <div className="form-options">
+          <div className="length-selector">
+            <label htmlFor="lengthPreset">Article length</label>
+            <select
+              id="lengthPreset"
+              value={lengthPreset}
+              onChange={(event) =>
+                setLengthPreset(event.target.value as LengthPreset)
+              }
+              disabled={loading || publishLoading}
+            >
+              {lengthOptions.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {`${option.label} (${option.helper})`}
+                </option>
+              ))}
+            </select>
+          </div>
           <label className="inline-checkbox">
             <input
               type="checkbox"

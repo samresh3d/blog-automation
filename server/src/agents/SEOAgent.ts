@@ -9,11 +9,13 @@ import {
   writeStageExchange,
   writeStageRetryDump,
 } from "../utils/agentRetryDump";
+import { LengthPreset } from "../types/LengthPreset";
 
 interface SEOAgentInput {
   topic: string;
   outline: string;
   runId?: string;
+  lengthPreset?: LengthPreset;
 }
 
 interface SEOAgentOutput {

@@ -9,11 +9,17 @@ import {
   writeStageExchange,
   writeStageRetryDump,
 } from "../utils/agentRetryDump";
+import {
+  DEFAULT_LENGTH_PRESET,
+  LENGTH_PRESET_CONFIG,
+  LengthPreset,
+} from "../types/LengthPreset";
 
 interface ArticleWriterInput {
   topic: string;
   outline: string;
   runId?: string;
+  lengthPreset?: LengthPreset;
 }
 
 interface WriterResponseItem {
@@ -44,6 +50,8 @@ export class ArticleWriterAgent
     const topic = input.topic?.trim();
     const outline = input.outline?.trim();
     const runId = input.runId?.trim();
+    const lengthPreset = input.lengthPreset ?? DEFAULT_LENGTH_PRESET;
+    const lengthConfig = LENGTH_PRESET_CONFIG[lengthPreset];
 
     if (!topic) {
       throw new Error("ArticleWriterAgent requires a topic");
@@ -60,7 +68,7 @@ export class ArticleWriterAgent
 
     while (attempt < maxAttempts) {
       const isRetry = attempt > 0;
-      const prompt = this.buildPrompt(topic, outline, isRetry);
+      const prompt = this.buildPrompt(topic, outline, lengthPreset, isRetry);
       const startedAt = Date.now();
       raw = await this.llm.generate(prompt, {
         system: STRICT_JSON_SYSTEM_PROMPT,
@@ -83,7 +91,7 @@ export class ArticleWriterAgent
         durationMs
       );
 
-      parseResult = this.parseBlocks(raw);
+      parseResult = this.parseBlocks(raw, topic);
 
       if (parseResult.fromJson) {
         break;
@@ -111,11 +119,11 @@ export class ArticleWriterAgent
             '{"contentBlocks": [{"type": "paragraph" | "quote", "text": string, "author"?: string}]}',
           context: `Topic: ${topic}`,
           instructions:
-            "Return between 5 and 8 contentBlocks. Only one block should have type \"quote\" and it must include author \"Samresh Pathak\".",
+            `Return between ${lengthConfig.writer.minParagraphs} and ${lengthConfig.writer.maxParagraphs} contentBlocks. Only one block should have type "quote" and it must include author "Samresh Pathak". Each paragraph block should have ${lengthConfig.writer.sentencesPerParagraph.min}-${lengthConfig.writer.sentencesPerParagraph.max} short sentences.`,
           stage: "writer:repair",
         });
         raw = repaired.json;
-        const repairedParse = this.parseBlocks(raw);
+        const repairedParse = this.parseBlocks(raw, topic);
         if (repairedParse.blocks.length > 0) {
           blocks = repairedParse.blocks;
           fromJson = repairedParse.fromJson;
@@ -133,35 +141,57 @@ export class ArticleWriterAgent
     };
   }
 
-  private buildPrompt(topic: string, outline: string, isRetry = false): string {
+  private buildPrompt(
+    topic: string,
+    outline: string,
+    lengthPreset: LengthPreset,
+    isRetry = false
+  ): string {
     const schemaExample =
       '{"contentBlocks":[{"type":"paragraph","text":"string"},{"type":"quote","text":"string","author":"Samresh Pathak"}]}'
         .replace(/\s+/g, " ");
 
+    const lengthConfig = LENGTH_PRESET_CONFIG[lengthPreset];
+    const paragraphRange = `${lengthConfig.writer.minParagraphs} to ${lengthConfig.writer.maxParagraphs}`;
+    const sentenceRange = `${lengthConfig.writer.sentencesPerParagraph.min}-${lengthConfig.writer.sentencesPerParagraph.max}`;
+
     const lines = [
-      "You are writing a devotional story article in the style of classic magazine essays about Lord Jagannath and His devotees.",
+      "You are writing a devotional story article in very simple Indian English about Lord Jagannath and His devotees.",
       "Return a single JSON object matching this shape (or clearly labeled sections we can convert):",
       schemaExample,
+      "",
+      `Length preset: ${lengthConfig.label} (aim for ${paragraphRange} total content blocks, including one quote). Match your pacing and detail to this preset.`,
+      "",
       "Overall style:",
-      "- The article should feel like a timeless spiritual tale similar to traditional narratives about saints' experiences with Lord Jagannath (without copying any existing text).",
-      "- Focus on one main experience, incident, or miracle connected to the Topic and Outline.",
-      "- Blend vivid storytelling with gentle explanation of the deeper spiritual meaning.",
-      "- Use warm, simple English with occasional Indian devotional terms like 'darshan', 'prasadam', 'bhakta', 'mandir', 'Mahaprabhu', etc., where natural.",
+      "- Write in very easy, clear English that a 10–12 year old child in India can understand.",
+      "- Use common, everyday words only. Avoid poetic or difficult words like: thrum, celestial, unwavering, subtle, illuminate, omnipresence, resonance, etc.",
+      "- Prefer short sentences (10–15 words). Avoid long, complex sentences with many commas.",
+      "- Tone should be warm, devotional and simple, like a story told in a satsang or pravachan.",
+      "- You may use a few natural Indian devotional words like 'darshan', 'prasadam', 'bhakta', 'mandir', 'Mahaprabhu', but keep the rest very simple.",
+      "- Avoid heavy or literary language. Do NOT try to sound like a classic English novel.",
       "",
       "Rules:",
-      "- Provide 5 to 7 items in contentBlocks (or equivalent paragraphs we can remap).",
-      "- All but one item should be \"type\": \"paragraph\" with 4–7 sentence devotional narration.",
-      "- Include exactly one \"type\": \"quote\" with \"author\": \"Samresh Pathak\" and one short inspirational sentence.",
+      `- Provide ${paragraphRange} items in contentBlocks (or equivalent paragraphs we can remap).`,
+      `- All but one item should be "type": "paragraph" with ${sentenceRange} short sentences.`,
+      "- Include exactly one \"type\": \"quote\" with \"author\": \"Samresh Pathak\" and one short inspirational line.",
+      "- The quote should also be simple and easy to understand.",
       "",
       "Rules for narrative structure:",
-      "- The first 1–2 paragraph blocks should set the scene: time, place (for example Jagannath Puri, mandir, street, river, etc.), who the devotee is, and their inner struggle or longing.",
-      "- The middle paragraph blocks should narrate the key experience or turning point in detail: what the devotee saw, felt, heard, and understood, step by step.",
-      "- The last paragraph block(s) should connect the incident to a universal lesson for the reader about faith, surrender, and Lord Jagannath's compassion or omnipresence.",
-      "- Keep the story in past tense and third person (he/she/they), but you may address the reader directly in the closing reflections.",
-      "- Respect cultural context and do not use sarcasm, dark humor or disrespectful tone.",
+      "- The first 1–2 paragraph blocks should set the scene: time, place (for example Jagannath Puri, mandir, street, river, etc.), who the devotee is, and their inner struggle or longing. Keep it simple.",
+      "- The middle paragraph blocks should narrate the key experience or turning point: what the devotee saw, felt, heard, and understood, step by step, in simple words.",
+      "- The last paragraph block(s) should connect the incident to a clear, simple lesson for the reader about faith, surrender, and Lord Jagannath's love.",
+      "- Keep the story in past tense and third person (he/she/they), but you may speak to the reader directly in the final 1–2 sentences.",
+      "- Respect cultural context. Do not use sarcasm, dark humor, or any disrespectful tone.",
       "",
-      "Important constraints:",
-      "- Keep the response as pure JSON when possible; if that is difficult, provide clearly separated paragraphs we can transform.",
+      "Language constraints (very important):",
+      "- Imagine your reader is a normal Indian person who is not very comfortable with difficult English.",
+      "- Do NOT use high-level or poetic vocabulary.",
+      "- If you think of a difficult word, immediately replace it with a simpler one.",
+      "- Use clear, direct expressions instead of metaphors.",
+      "- Avoid words that many people in small towns may not understand.",
+      "",
+      "Formatting constraints:",
+      "- Keep the response as pure JSON when possible.",
       "- Do not add extra top-level fields beyond contentBlocks.",
       "",
       `Topic: ${topic}`,
@@ -172,7 +202,8 @@ export class ArticleWriterAgent
     if (isRetry) {
       lines.push(
         "",
-        "Reminder: The previous response did not contain usable content. Provide full paragraphs (ideally JSON) so we can convert them."
+        "Reminder: The previous response did not contain usable content. Provide full, simple paragraphs (ideally JSON) so we can convert them.",
+        "Again: Use only easy words and short sentences suitable for a 10–12 year old child in India."
       );
     }
 
@@ -227,7 +258,10 @@ export class ArticleWriterAgent
   }
 
 
-  private parseBlocks(raw: string): {
+  private parseBlocks(
+    raw: string,
+    topic: string
+  ): {
     blocks: ContentBlock[];
     fromJson: boolean;
   } {
@@ -237,7 +271,7 @@ export class ArticleWriterAgent
 
     if (!jsonCandidate) {
       return {
-        blocks: this.ensureQuote([...fallbackParagraphs]),
+        blocks: this.ensureQuote([...fallbackParagraphs], topic),
         fromJson: false,
       };
     }
@@ -252,13 +286,13 @@ export class ArticleWriterAgent
 
         if (partialBlocks.length > 0) {
           return {
-            blocks: this.ensureQuote(partialBlocks),
+            blocks: this.ensureQuote(partialBlocks, topic),
             fromJson: false,
           };
         }
 
         return {
-          blocks: this.ensureQuote([...fallbackParagraphs]),
+          blocks: this.ensureQuote([...fallbackParagraphs], topic),
           fromJson: false,
         };
       }
@@ -269,13 +303,13 @@ export class ArticleWriterAgent
 
       if (blocks.length === 0) {
         return {
-          blocks: this.ensureQuote([...fallbackParagraphs]),
+          blocks: this.ensureQuote([...fallbackParagraphs], topic),
           fromJson: false,
         };
       }
 
       return {
-        blocks: this.ensureQuote(blocks),
+        blocks: this.ensureQuote(blocks, topic),
         fromJson: true,
       };
     } catch (error) {
@@ -285,13 +319,13 @@ export class ArticleWriterAgent
 
       if (partialBlocks.length > 0) {
         return {
-          blocks: this.ensureQuote(partialBlocks),
+          blocks: this.ensureQuote(partialBlocks, topic),
           fromJson: false,
         };
       }
 
       return {
-        blocks: this.ensureQuote([...fallbackParagraphs]),
+        blocks: this.ensureQuote([...fallbackParagraphs], topic),
         fromJson: false,
       };
     }
@@ -434,7 +468,7 @@ export class ArticleWriterAgent
     return items;
   }
 
-  private ensureQuote(blocks: ContentBlock[]): ContentBlock[] {
+  private ensureQuote(blocks: ContentBlock[], topic: string): ContentBlock[] {
     const result = [...blocks];
 
     const hasParagraph = result.some(
@@ -453,14 +487,7 @@ export class ArticleWriterAgent
     );
 
     if (!hasQuote) {
-      return [
-        ...result,
-        {
-          __component: "story.quote",
-          text: "Faith transforms adversity into grace.",
-          author: "Samresh Pathak",
-        },
-      ];
+      return [...result, this.buildFallbackQuote(topic)];
     }
 
     return result.map((block) => {
@@ -474,5 +501,15 @@ export class ArticleWriterAgent
 
       return block;
     });
+  }
+
+  private buildFallbackQuote(topic: string): ContentBlock {
+    const simplified = topic.replace(/\s+/g, " ").trim();
+
+    return {
+      __component: "story.quote",
+      text: `May the story of ${simplified} kindle deeper faith in Lord Jagannath's grace.`,
+      author: "Samresh Pathak",
+    };
   }
 }

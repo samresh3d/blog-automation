@@ -8,10 +8,16 @@ import {
   writeStageExchange,
   writeStageRetryDump,
 } from "../utils/agentRetryDump";
+import {
+  DEFAULT_LENGTH_PRESET,
+  LENGTH_PRESET_CONFIG,
+  LengthPreset,
+} from "../types/LengthPreset";
 
 interface TopicPlannerInput {
   topic: string;
   runId?: string;
+  lengthPreset?: LengthPreset;
 }
 
 interface OutlineSection {
@@ -47,6 +53,8 @@ export class TopicPlannerAgent
   async run(input: TopicPlannerInput): Promise<TopicPlannerOutput> {
     const topic = input.topic?.trim();
     const runId = input.runId?.trim();
+    const lengthPreset = input.lengthPreset ?? DEFAULT_LENGTH_PRESET;
+    const lengthConfig = LENGTH_PRESET_CONFIG[lengthPreset];
 
     if (!topic) {
       throw new Error("TopicPlannerAgent requires a topic");
@@ -59,7 +67,7 @@ export class TopicPlannerAgent
 
     while (attempt < maxAttempts) {
       const isRetry = attempt > 0;
-      const prompt = this.buildPrompt(topic, isRetry);
+      const prompt = this.buildPrompt(topic, lengthPreset, isRetry);
       const startedAt = Date.now();
       raw = await this.llm.generate(prompt, {
         system: STRICT_JSON_SYSTEM_PROMPT,
@@ -110,7 +118,7 @@ export class TopicPlannerAgent
             '{"synopsis": string, "sections": [{"heading": string, "summary": string, "bullets": string[]}]}',
           context: `Topic: ${topic}`,
           instructions:
-            "Ensure sections array has between 5 and 7 entries. Each bullet must be short and free of numbering.",
+            `Ensure sections array has between ${lengthConfig.planner.minSections} and ${lengthConfig.planner.maxSections} entries. Each section should include ${lengthConfig.planner.bulletCount.min}-${lengthConfig.planner.bulletCount.max} short bullets with no numbering.`,
           stage: "planner:repair",
         });
 
@@ -123,7 +131,7 @@ export class TopicPlannerAgent
     }
 
     if (!plan) {
-      plan = this.buildFallbackPlan(topic, raw);
+      plan = this.buildFallbackPlan(topic, raw, lengthPreset);
     }
 
     const outline = this.formatOutline(plan);
@@ -182,10 +190,18 @@ export class TopicPlannerAgent
       );
     }
   }
-  private buildPrompt(topic: string, isRetry = false): string {
+  private buildPrompt(
+    topic: string,
+    lengthPreset: LengthPreset,
+    isRetry = false
+  ): string {
     const schemaExample =
       '{"synopsis":"string","sections":[{"heading":"string","summary":"string","bullets":["string", "string"]}]}'
         .replace(/\s+/g, " ");
+
+    const lengthConfig = LENGTH_PRESET_CONFIG[lengthPreset];
+    const sectionRange = `${lengthConfig.planner.minSections} to ${lengthConfig.planner.maxSections}`;
+    const bulletRange = `${lengthConfig.planner.bulletCount.min}-${lengthConfig.planner.bulletCount.max}`;
 
     const lines = [
       "You are an expert devotional content planner.",
@@ -194,9 +210,11 @@ export class TopicPlannerAgent
       "Return a single JSON object that matches this exact shape (or clearly labeled sections we can convert):",
       schemaExample,
       "",
+      `Length preset: ${lengthConfig.label} (aim for ${sectionRange} sections). Match the scope and pacing to this preset so the writer can deliver a ${lengthConfig.label.toLowerCase()} article.`,
+      "",
       "Guidelines:",
-      "- Provide 5 to 7 sections in the sections array.",
-      "- Each section must include non-empty heading, summary, and an array of 2–4 short bullet strings.",
+      `- Provide ${sectionRange} sections in the sections array.`,
+      `- Each section must include non-empty heading, summary, and an array of ${bulletRange} short bullet strings.`,
       "- Avoid numbering, markdown, or additional commentary within the strings.",
       "- Keep the response as pure JSON when possible; if that is not feasible, output the information in a clearly structured format we can repair.",
       "",
@@ -281,10 +299,15 @@ export class TopicPlannerAgent
     return lines.join("\n");
   }
 
-  private buildFallbackPlan(topic: string, raw: string): OutlinePlan {
+  private buildFallbackPlan(
+    topic: string,
+    raw: string,
+    lengthPreset: LengthPreset
+  ): OutlinePlan {
     console.warn("Planner fallback activated due to malformed JSON response.");
 
     const sanitizedTopic = topic.replace(/\s+/g, " ").trim();
+    const lengthConfig = LENGTH_PRESET_CONFIG[lengthPreset];
 
     const defaultSections: OutlineSection[] = [
       {
@@ -318,6 +341,26 @@ export class TopicPlannerAgent
         ],
       },
       {
+        heading: "Echoes of the Kirtan",
+        summary:
+          "Describe how community singing or kirtan deepens the devotee's hope and draws divine attention to their plea.",
+        bullets: [
+          "Highlight a memorable bhajan or chant",
+          "Note the emotions shared by the devotees",
+          "Show how the music changes the atmosphere",
+        ],
+      },
+      {
+        heading: "Guidance from the Elders",
+        summary:
+          "Share the counsel or gentle corrections offered by senior devotees that keep the seeker grounded in humility.",
+        bullets: [
+          "Describe a key piece of advice",
+          "Explain how the devotee receives it",
+          "Connect the advice to scripture or tradition",
+        ],
+      },
+      {
         heading: "Lessons for Devotees",
         summary:
           "Extract spiritual lessons, virtues, and philosophical insights that devotees can apply today.",
@@ -328,6 +371,16 @@ export class TopicPlannerAgent
         ],
       },
       {
+        heading: "Festival of Gratitude",
+        summary:
+          "Relate how the devotee gives thanks through seva, festival service, or a small vow after receiving grace.",
+        bullets: [
+          "Mention a specific festival moment",
+          "Show the devotee's offerings or service",
+          "Tie the gratitude to future resolve",
+        ],
+      },
+      {
         heading: "Living the Narrative Today",
         summary:
           "Offer modern reflections, community practices, and ways to embody the story's protective grace.",
@@ -335,6 +388,16 @@ export class TopicPlannerAgent
           "Suggest devotional observances",
           "Share community or festival connections",
           "Encourage personal meditation or seva",
+        ],
+      },
+      {
+        heading: "Carrying the Blessing Home",
+        summary:
+          "Illustrate how the devotee shares the blessing with family or community, keeping Lord Jagannath at the center of daily life.",
+        bullets: [
+          "Note changes in family or community life",
+          "Share a simple practice adopted at home",
+          "End with a hopeful message for readers",
         ],
       },
       {
@@ -350,12 +413,16 @@ export class TopicPlannerAgent
     ];
 
     const synopsisFromRaw = this.extractFirstSentence(raw);
+    const availableSections = defaultSections.length;
+    const targetMin = Math.min(lengthConfig.planner.minSections, availableSections);
+    const targetMax = Math.min(lengthConfig.planner.maxSections, availableSections);
+    const targetCount = Math.max(targetMin, Math.min(targetMax, availableSections));
 
     return {
       synopsis:
         synopsisFromRaw ??
         `A devotional exploration of ${sanitizedTopic}, highlighting steadfast faith, divine protection, and practical lessons for seekers.`,
-      sections: defaultSections,
+      sections: defaultSections.slice(0, targetCount),
     };
   }
 

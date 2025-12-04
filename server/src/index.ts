@@ -19,6 +19,33 @@ import {
   RecordedStageEvent,
 } from "./utils/ProgressRecorder";
 import { resetRunData } from "./utils/dataCleanup";
+import {
+  DEFAULT_LENGTH_PRESET,
+  LengthPreset,
+  isLengthPreset,
+} from "./types/LengthPreset";
+
+const normalizePublishFlag = (value: unknown): boolean => {
+  if (typeof value === "boolean") {
+    return value;
+  }
+
+  if (typeof value === "string") {
+    const trimmed = value.trim().toLowerCase();
+    if (trimmed === "true" || trimmed === "1" || trimmed === "yes") {
+      return true;
+    }
+    if (trimmed === "false" || trimmed === "0" || trimmed === "no") {
+      return false;
+    }
+  }
+
+  if (typeof value === "number") {
+    return value === 1;
+  }
+
+  return false;
+};
 
 const app = express();
 
@@ -30,11 +57,12 @@ app.use(express.json());
 app.post("/api/articles/generate", async (req, res) => {
   const topic = (req.body?.topic as string | undefined)?.trim();
   const publishRaw = req.body?.publish;
+  const lengthPresetRaw = req.body?.lengthPreset as LengthPreset | undefined;
+  const lengthPreset = isLengthPreset(lengthPresetRaw)
+    ? lengthPresetRaw
+    : DEFAULT_LENGTH_PRESET;
 
-  const publish =
-    typeof publishRaw === "string"
-      ? publishRaw.toLowerCase() === "true"
-      : Boolean(publishRaw);
+  const publish = normalizePublishFlag(publishRaw);
 
   if (!topic) {
     return res.status(400).json({
@@ -51,10 +79,10 @@ app.post("/api/articles/generate", async (req, res) => {
 
   console.log(
     `[API] /api/articles/generate received` +
-      ` topic="${topic}" publish=${publish} runId=${runId}`
+      ` topic="${topic}" publish=${publish} lengthPreset=${lengthPreset} runId=${runId}`
   );
 
-  const ollamaClient = new OllamaClient();
+  const ollamaClient = new OllamaClient({ lengthPreset });
   const strapiClient = new StrapiClient();
 
   const jsonRepair = new JsonRepairAgent(ollamaClient);
@@ -83,6 +111,7 @@ app.post("/api/articles/generate", async (req, res) => {
         topic,
         publish,
         startedAt,
+        lengthPreset,
       });
     } catch (error) {
       console.error("Failed to initialise progress recorder", error);
@@ -140,6 +169,7 @@ app.post("/api/articles/generate", async (req, res) => {
       topic,
       publish,
       startedAt,
+      lengthPreset,
     });
 
     const reporter = (update: ProgressUpdate) => {
@@ -169,11 +199,12 @@ app.post("/api/articles/generate", async (req, res) => {
       }
     });
 
-      try {
-        const { created, payload, published } = await crew.run(topic, reporter, {
-          publish,
-          runId,
-        });
+    try {
+      const { created, payload, published } = await crew.run(topic, reporter, {
+        publish,
+        runId,
+        lengthPreset,
+      });
       const articleId = (created as any)?.data?.id ?? null;
       const completedAt = new Date().toISOString();
 
@@ -186,6 +217,7 @@ app.post("/api/articles/generate", async (req, res) => {
         payload,
         timestamp: new Date().toISOString(),
         runId,
+        lengthPreset,
       });
 
       console.log(
@@ -224,7 +256,7 @@ app.post("/api/articles/generate", async (req, res) => {
           update.data ?? ""
         );
       },
-        { publish, runId }
+      { publish, runId, lengthPreset }
     );
 
     const articleId = (created as any)?.data?.id ?? null;
@@ -253,6 +285,7 @@ app.post("/api/articles/generate", async (req, res) => {
       payload,
       progress: updates,
       runId,
+      lengthPreset,
     });
   } catch (error) {
     console.error("Failed to generate article", error);
@@ -269,6 +302,7 @@ app.post("/api/articles/generate", async (req, res) => {
       success: false,
       error: message,
       runId,
+      lengthPreset,
     });
   }
 });

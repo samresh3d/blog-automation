@@ -6,6 +6,10 @@ import {
   FeaturedImage,
   PageArticleCreatePayload,
 } from "../types/StrapiArticle";
+import {
+  DEFAULT_LENGTH_PRESET,
+  LengthPreset,
+} from "../types/LengthPreset";
 
 interface CrewResult {
   created: unknown | null;
@@ -16,6 +20,7 @@ interface CrewResult {
 interface CrewRunOptions {
   publish?: boolean;
   runId?: string;
+  lengthPreset?: LengthPreset;
 }
 
 export type ProgressStage = "planner" | "writer" | "seo" | "strapi";
@@ -39,68 +44,67 @@ const AUTHOR: Author = {
 };
 
 const FEATURED_IMAGE: FeaturedImage = {
-  id: 24,
-  name: "prahlada_narasimha_banner.png",
-  alternativeText:
-    "Banner image depicting the story of Prahlada and Narasimha in Hindu mythology, showcasing themes of unwavering faith and divine protection.",
+  id: 179,
+  name: "jagannath-story-placeholder.png",
+  alternativeText: "Lord Jagannath seated serenely inside the temple sanctum, illustrated in warm golden hues.",
   caption: null,
-  width: 1024,
+  width: 1536,
   height: 1024,
   formats: {
     large: {
       ext: ".png",
-      url: "https://supreme-gem-31f8ab630c.media.strapiapp.com/large_prahlada_narasimha_banner_aa752a64ae.png",
-      hash: "large_prahlada_narasimha_banner_aa752a64ae",
+      url: "https://supreme-gem-31f8ab630c.media.strapiapp.com/large_jagannath_story_placeholder_4031d77c20.png",
+      hash: "large_jagannath_story_placeholder_4031d77c20",
       mime: "image/png",
-      name: "large_prahlada_narasimha_banner.png",
+      name: "large_jagannath_story_placeholder.png",
       path: null,
-      size: 2592.2,
+      size: 2168.44,
       width: 1000,
-      height: 1000,
-      sizeInBytes: 2592201,
-    },
-    small: {
-      ext: ".png",
-      url: "https://supreme-gem-31f8ab630c.media.strapiapp.com/small_prahlada_narasimha_banner_aa752a64ae.png",
-      hash: "small_prahlada_narasimha_banner_aa752a64ae",
-      mime: "image/png",
-      name: "small_prahlada_narasimha_banner.png",
-      path: null,
-      size: 689.08,
-      width: 500,
-      height: 500,
-      sizeInBytes: 689081,
+      height: 667,
+      sizeInBytes: 2168440,
     },
     medium: {
       ext: ".png",
-      url: "https://supreme-gem-31f8ab630c.media.strapiapp.com/medium_prahlada_narasimha_banner_aa752a64ae.png",
-      hash: "medium_prahlada_narasimha_banner_aa752a64ae",
+      url: "https://supreme-gem-31f8ab630c.media.strapiapp.com/medium_jagannath_story_placeholder_4031d77c20.png",
+      hash: "medium_jagannath_story_placeholder_4031d77c20",
       mime: "image/png",
-      name: "medium_prahlada_narasimha_banner.png",
+      name: "medium_jagannath_story_placeholder.png",
       path: null,
-      size: 1521.49,
+      size: 1295.63,
       width: 750,
-      height: 750,
-      sizeInBytes: 1521488,
+      height: 500,
+      sizeInBytes: 1295630,
+    },
+    small: {
+      ext: ".png",
+      url: "https://supreme-gem-31f8ab630c.media.strapiapp.com/small_jagannath_story_placeholder_4031d77c20.png",
+      hash: "small_jagannath_story_placeholder_4031d77c20",
+      mime: "image/png",
+      name: "small_jagannath_story_placeholder.png",
+      path: null,
+      size: 592.11,
+      width: 500,
+      height: 333,
+      sizeInBytes: 592110,
     },
     thumbnail: {
       ext: ".png",
-      url: "https://supreme-gem-31f8ab630c.media.strapiapp.com/thumbnail_prahlada_narasimha_banner_aa752a64ae.png",
-      hash: "thumbnail_prahlada_narasimha_banner_aa752a64ae",
+      url: "https://supreme-gem-31f8ab630c.media.strapiapp.com/thumbnail_jagannath_story_placeholder_4031d77c20.png",
+      hash: "thumbnail_jagannath_story_placeholder_4031d77c20",
       mime: "image/png",
-      name: "thumbnail_prahlada_narasimha_banner.png",
+      name: "thumbnail_jagannath_story_placeholder.png",
       path: null,
-      size: 70.29,
+      size: 59.05,
       width: 156,
-      height: 156,
-      sizeInBytes: 70290,
+      height: 104,
+      sizeInBytes: 59050,
     },
   },
-  hash: "prahlada_narasimha_banner_aa752a64ae",
+  hash: "jagannath_story_placeholder_4031d77c20",
   ext: ".png",
   mime: "image/png",
-  size: 612.4,
-  url: "https://supreme-gem-31f8ab630c.media.strapiapp.com/prahlada_narasimha_banner_aa752a64ae.png",
+  size: 825,
+  url: "https://supreme-gem-31f8ab630c.media.strapiapp.com/jagannath_story_placeholder.png",
   previewUrl: null,
   provider: "strapi-provider-upload-strapi-cloud",
   provider_metadata: null,
@@ -108,7 +112,9 @@ const FEATURED_IMAGE: FeaturedImage = {
 
 interface TopicPlannerOutput {
   outline: string;
-  plan?: unknown;
+  plan?: {
+    synopsis?: string | null;
+  } | null;
   raw?: string;
   usedRepair?: boolean;
 }
@@ -135,15 +141,25 @@ interface SEOAgentOutput {
 export class ArticleCrew {
   constructor(
     private readonly topicPlanner: Agent<
-      { topic: string; runId?: string },
+      { topic: string; runId?: string; lengthPreset?: LengthPreset },
       TopicPlannerOutput
     >,
     private readonly articleWriter: Agent<
-      { topic: string; outline: string; runId?: string },
+      {
+        topic: string;
+        outline: string;
+        runId?: string;
+        lengthPreset?: LengthPreset;
+      },
       ArticleWriterOutput
     >,
     private readonly seoAgent: Agent<
-      { topic: string; outline: string; runId?: string },
+      {
+        topic: string;
+        outline: string;
+        runId?: string;
+        lengthPreset?: LengthPreset;
+      },
       SEOAgentOutput
     >,
     private readonly strapiClient: StrapiClient
@@ -162,6 +178,7 @@ export class ArticleCrew {
 
     const publish = options.publish ?? false;
     const runId = options.runId?.trim();
+    const lengthPreset = options.lengthPreset ?? DEFAULT_LENGTH_PRESET;
 
     const plannerResult = await this.executeStage(
       "planner",
@@ -169,6 +186,7 @@ export class ArticleCrew {
         this.topicPlanner.run({
           topic: normalizedTopic,
           runId,
+          lengthPreset,
         }),
       reporter,
       (result) => ({
@@ -177,6 +195,7 @@ export class ArticleCrew {
             ? `${result.outline.slice(0, 237)}...`
             : result.outline,
         usedRepair: Boolean(result.usedRepair),
+        lengthPreset,
       })
     );
 
@@ -187,6 +206,7 @@ export class ArticleCrew {
           topic: normalizedTopic,
           outline: plannerResult.outline,
           runId,
+          lengthPreset,
         }),
       reporter,
       (result) => ({
@@ -197,6 +217,7 @@ export class ArticleCrew {
           (block) => block.__component === "story.quote"
         ).length,
         usedRepair: Boolean(result.usedRepair),
+        lengthPreset,
       })
     );
 
@@ -207,12 +228,14 @@ export class ArticleCrew {
           topic: normalizedTopic,
           outline: plannerResult.outline,
           runId,
+          lengthPreset,
         }),
       reporter,
       (result) => ({
         slug: result.slug,
         metaTitle: result.seo.metaTitle,
         usedRepair: Boolean(result.usedRepair),
+        lengthPreset,
       })
     );
 
@@ -225,7 +248,7 @@ export class ArticleCrew {
         publishDate: new Date().toISOString().slice(0, 10),
         readingTime: this.estimateReadingTime(writerResult.contentBlocks),
         featured: true,
-        imageAlt: `Illustration inspired by ${normalizedTopic}.`,
+        imageAlt: this.buildImageAlt(normalizedTopic),
         author: AUTHOR,
         featuredImage: FEATURED_IMAGE,
         content: writerResult.contentBlocks,
@@ -314,5 +337,10 @@ export class ArticleCrew {
 
     const minutes = Math.max(1, Math.round(words / 200));
     return minutes;
+  }
+
+  private buildImageAlt(topic: string): string {
+    const simplifiedTopic = topic.replace(/\s+/g, " ").trim();
+    return `Illustration inspired by ${simplifiedTopic}.`;
   }
 }

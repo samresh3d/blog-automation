@@ -1,4 +1,14 @@
 import axios, { AxiosError } from "axios";
+import {
+  DEFAULT_LENGTH_PRESET,
+  LengthPreset,
+} from "../types/LengthPreset";
+
+const LENGTH_PRESET_TIMEOUT_MS: Record<LengthPreset, number> = {
+  short: 720_000,
+  medium: 900_000,
+  detailed: 1_200_000,
+};
 
 export interface GenerateConfig {
   format?: string;
@@ -16,10 +26,11 @@ export class OllamaClient {
   private readonly maxTokens?: number;
   private readonly defaultNumPredict: number;
 
-  constructor() {
+  constructor(options: { lengthPreset?: LengthPreset } = {}) {
+    const { lengthPreset } = options;
     this.baseUrl = (process.env.OLLAMA_BASE_URL ?? "http://localhost:11434").replace(/\/$/, "");
     this.model = process.env.OLLAMA_MODEL ?? "gpt-oss:20b";
-    this.timeoutMs = Number(process.env.OLLAMA_TIMEOUT_MS ?? 900_000);
+    this.timeoutMs = this.resolveTimeout(lengthPreset);
     this.maxTokens = this.parseMaxTokens(process.env.OLLAMA_MAX_TOKENS);
     this.defaultNumPredict = this.resolveDefaultNumPredict();
 
@@ -118,6 +129,17 @@ export class OllamaClient {
         `Failed to generate text from Ollama: ${status} ${statusText ?? ""}`.trim()
       );
     }
+  }
+
+  private resolveTimeout(lengthPreset?: LengthPreset): number {
+    const envTimeout = this.parseTimeoutMs(process.env.OLLAMA_TIMEOUT_MS);
+
+    if (envTimeout !== undefined) {
+      return envTimeout;
+    }
+
+    const preset = lengthPreset ?? DEFAULT_LENGTH_PRESET;
+    return LENGTH_PRESET_TIMEOUT_MS[preset] ?? LENGTH_PRESET_TIMEOUT_MS[DEFAULT_LENGTH_PRESET];
   }
 
   private async postGenerate(payload: Record<string, unknown>): Promise<any> {
@@ -323,6 +345,23 @@ export class OllamaClient {
     if (!Number.isFinite(parsed) || parsed <= 0) {
       console.warn(
         `Ignoring invalid OLLAMA_MAX_TOKENS value (${rawValue}). Expected positive number.`
+      );
+      return undefined;
+    }
+
+    return Math.floor(parsed);
+  }
+
+  private parseTimeoutMs(rawValue: string | undefined): number | undefined {
+    if (!rawValue) {
+      return undefined;
+    }
+
+    const parsed = Number(rawValue);
+
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      console.warn(
+        `Ignoring invalid OLLAMA_TIMEOUT_MS value (${rawValue}). Expected positive number.`
       );
       return undefined;
     }
