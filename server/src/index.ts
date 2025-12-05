@@ -1,19 +1,11 @@
 import "dotenv/config";
-import express from "express";
+import express, { Request, Response } from "express";
 import cors from "cors";
 import { randomUUID } from "crypto";
 import { resolve } from "path";
 
-import { OllamaClient } from "./llm/OllamaClient";
 import { StrapiClient } from "./strapi/StrapiClient";
-import { TopicPlannerAgent } from "./agents/TopicPlannerAgent";
-import { ArticleWriterAgent } from "./agents/ArticleWriterAgent";
-import { SEOAgent } from "./agents/SEOAgent";
-import { JsonRepairAgent } from "./agents/JsonRepairAgent";
-import {
-  ArticleCrew,
-  ProgressUpdate,
-} from "./workflow/ArticleCrew";
+import { ProgressUpdate } from "./workflow/ArticleCrew";
 import {
   ProgressRecorder,
   RecordedStageEvent,
@@ -24,6 +16,10 @@ import {
   LengthPreset,
   isLengthPreset,
 } from "./types/LengthPreset";
+import { TelegramBotManager } from "./telegram/TelegramBotManager";
+import { TelegramApprovalPayload, TelegramRunRecord } from "./telegram/types";
+import { createArticleCrew } from "./workflow/createArticleCrew";
+import { PageArticleCreatePayload } from "./types/StrapiArticle";
 
 const normalizePublishFlag = (value: unknown): boolean => {
   if (typeof value === "boolean") {
@@ -50,6 +46,66 @@ const normalizePublishFlag = (value: unknown): boolean => {
 const app = express();
 
 const progressDir = resolve(__dirname, "..", "..", "data", "progress");
+const telegramRunsPath = resolve(
+  __dirname,
+  "..",
+  "..",
+  "data",
+  "telegram",
+  "runs.json"
+);
+
+const telegramBotManager = TelegramBotManager.initialize({
+  runStorePath: telegramRunsPath,
+});
+
+const CONTROL_SECRET_HEADER = "x-control-secret";
+
+const isLocalRequest = (req: Request): boolean => {
+  const remoteAddress = req.ip ?? "";
+  if (!remoteAddress) {
+    return false;
+  }
+
+  if (remoteAddress === "::1" || remoteAddress === "127.0.0.1") {
+    return true;
+  }
+
+  if (remoteAddress === "::ffff:127.0.0.1") {
+    return true;
+  }
+
+  return false;
+};
+
+const ensureControlAuthorized = (req: Request, res: Response): boolean => {
+  const controlSecret = (process.env.TELEGRAM_CONTROL_SECRET ?? "").trim();
+  const headerSecret = (req.header(CONTROL_SECRET_HEADER) ?? "").trim();
+
+  if (controlSecret) {
+    if (headerSecret === controlSecret) {
+      return true;
+    }
+    if (isLocalRequest(req)) {
+      return true;
+    }
+    res.status(403).json({
+      success: false,
+      error: "Unauthorized",
+    });
+    return false;
+  }
+
+  if (isLocalRequest(req)) {
+    return true;
+  }
+
+  res.status(403).json({
+    success: false,
+    error: "Unauthorized",
+  });
+  return false;
+};
 
 app.use(cors());
 app.use(express.json());
@@ -82,20 +138,7 @@ app.post("/api/articles/generate", async (req, res) => {
       ` topic="${topic}" publish=${publish} lengthPreset=${lengthPreset} runId=${runId}`
   );
 
-  const ollamaClient = new OllamaClient({ lengthPreset });
-  const strapiClient = new StrapiClient();
-
-  const jsonRepair = new JsonRepairAgent(ollamaClient);
-  const topicPlanner = new TopicPlannerAgent(ollamaClient, jsonRepair);
-  const articleWriter = new ArticleWriterAgent(ollamaClient, jsonRepair);
-  const seoAgent = new SEOAgent(ollamaClient, jsonRepair);
-
-  const crew = new ArticleCrew(
-    topicPlanner,
-    articleWriter,
-    seoAgent,
-    strapiClient
-  );
+  const crew = createArticleCrew(lengthPreset);
 
   try {
     await resetRunData();
@@ -363,6 +406,389 @@ app.get("/api/articles/progress/latest", async (_req, res) => {
     });
   }
 });
+
+app.get("/api/telegram/status", (_req, res) => {
+  const status = telegramBotManager.getStatus();
+  res.json({
+    success: true,
+    status,
+  });
+});
+
+app.get("/api/telegram/runs", (req, res) => {
+  const limitParam = req.query.limit;
+  const limit = typeof limitParam === "string" ? Number(limitParam) : undefined;
+  const safeLimit = Number.isFinite(limit) && limit && limit > 0 ? limit : 20;
+
+  const runs = telegramBotManager.listRecentRuns(safeLimit);
+  const summary = telegramBotManager.getStatus();
+
+  res.json({
+    success: true,
+    runs,
+    summary,
+  });
+});
+
+app.get("/api/telegram/runs/:runId/preview", (req, res) => {
+  const runId = (req.params.runId ?? "").trim();
+  const token = (req.query.token as string | undefined)?.trim();
+
+  if (!runId) {
+    return res.status(400).send("Missing runId");
+  }
+
+  if (!token) {
+    return res.status(400).send("Missing token");
+  }
+
+  const run = telegramBotManager.getRunStore().getRun(runId);
+
+  if (!run) {
+    return res.status(404).send("Run not found");
+  }
+
+  if (run.approvalToken !== token) {
+    return res.status(403).send("Invalid token");
+  }
+
+  const payload = run.payload as PageArticleCreatePayload | undefined;
+
+  if (!payload || !payload.data) {
+    return res.status(404).send("Preview unavailable");
+  }
+
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store");
+  res.send(renderPreviewPage(run, payload));
+});
+
+app.post("/api/telegram/start", async (req, res) => {
+  if (!ensureControlAuthorized(req, res)) {
+    return;
+  }
+
+  try {
+    const status = await telegramBotManager.start();
+    res.json({
+      success: true,
+      status,
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Unable to start Telegram bot";
+    res.status(500).json({
+      success: false,
+      error: message,
+    });
+  }
+});
+
+app.post("/api/telegram/stop", async (req, res) => {
+  if (!ensureControlAuthorized(req, res)) {
+    return;
+  }
+
+  try {
+    const status = await telegramBotManager.stop();
+    res.json({
+      success: true,
+      status,
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Unable to stop Telegram bot";
+    res.status(500).json({
+      success: false,
+      error: message,
+    });
+  }
+});
+
+app.post("/api/telegram/approve", async (req, res) => {
+  if (!ensureControlAuthorized(req, res)) {
+    return;
+  }
+
+  const payload = req.body as TelegramApprovalPayload | undefined;
+  const runId = payload?.runId?.trim();
+  const approvalToken = payload?.approvalToken?.trim();
+  const action = (payload?.action ?? "approve") as
+    | "approve"
+    | "reject"
+    | "regen";
+
+  if (!runId || !approvalToken) {
+    res.status(400).json({
+      success: false,
+      error: "runId and approvalToken are required",
+    });
+    return;
+  }
+
+  try {
+    const run = await telegramBotManager.handleApprovalAction(
+      action,
+      runId,
+      approvalToken
+    );
+
+    res.json({
+      success: true,
+      run,
+      action,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Approval failed";
+    res.status(400).json({
+      success: false,
+      error: message,
+    });
+  }
+});
+
+function renderPreviewPage(
+  run: TelegramRunRecord,
+  payload: PageArticleCreatePayload
+): string {
+  const data = payload.data ?? ({} as PageArticleCreatePayload["data"]);
+  const title = escapeHtml(data.title || run.topic);
+  const description = data.description
+    ? `<p class="description">${escapeHtml(data.description)}</p>`
+    : "";
+  const topicCopy = escapeHtml(run.topic);
+  const lengthLabel = formatLengthPreset(run.lengthPreset);
+  const readingTime = Number.isFinite(data.readingTime)
+    ? Math.max(1, Number(data.readingTime))
+    : null;
+  const readingChip = readingTime ? `<span class="chip">${readingTime} min read</span>` : "";
+  const publishChip = data.publishDate
+    ? `<span class="chip">Publish date: ${escapeHtml(data.publishDate)}</span>`
+    : "";
+  const updated = run.updatedAt
+    ? new Date(run.updatedAt).toLocaleString("en-GB", {
+        day: "2-digit",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : null;
+  const updatedNote = updated
+    ? `<p class="meta-note">Last updated ${escapeHtml(updated)}</p>`
+    : "";
+  const contentHtml = renderContentBlocks(payload);
+
+  return `<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>${title} · Preview</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+        background: #f5f6f9;
+        color: #1f2933;
+      }
+
+      header {
+        background: #111827;
+        color: #ffffff;
+        padding: 32px 16px;
+        text-align: center;
+      }
+
+      header h1 {
+        margin: 0 auto 8px;
+        max-width: 720px;
+        font-size: 28px;
+        font-weight: 600;
+        line-height: 1.3;
+      }
+
+      header p.topic {
+        margin: 0 auto 16px;
+        max-width: 720px;
+        font-size: 16px;
+        opacity: 0.85;
+      }
+
+      .chips {
+        display: flex;
+        gap: 8px;
+        justify-content: center;
+        flex-wrap: wrap;
+      }
+
+      .chip {
+        display: inline-flex;
+        align-items: center;
+        border-radius: 999px;
+        padding: 4px 12px;
+        font-size: 13px;
+        background: rgba(255, 255, 255, 0.16);
+        color: #f9fafb;
+      }
+
+      main {
+        max-width: 720px;
+        margin: -32px auto 48px;
+        background: #ffffff;
+        border-radius: 16px;
+        box-shadow: 0 16px 32px rgba(15, 23, 42, 0.12);
+        padding: 32px 24px 48px;
+      }
+
+      main h2 {
+        margin-top: 40px;
+        font-size: 22px;
+        font-weight: 600;
+      }
+
+      main p {
+        line-height: 1.7;
+        font-size: 16px;
+        margin: 16px 0;
+      }
+
+      main p.description {
+        font-size: 18px;
+        font-weight: 500;
+        color: #27303f;
+      }
+
+      blockquote {
+        margin: 24px 0;
+        padding: 16px 24px;
+        border-left: 4px solid #2563eb;
+        background: #eff6ff;
+        color: #1d2b4d;
+        font-style: italic;
+      }
+
+      blockquote footer {
+        margin-top: 12px;
+        font-size: 14px;
+        font-style: normal;
+        color: #1e3a8a;
+      }
+
+      .empty {
+        margin: 32px 0;
+        padding: 24px;
+        border-radius: 12px;
+        background: #f3f4f6;
+        text-align: center;
+        color: #6b7280;
+      }
+
+      footer.preview-meta {
+        max-width: 720px;
+        margin: 0 auto 48px;
+        padding: 0 24px;
+        color: #4b5563;
+        font-size: 14px;
+        text-align: center;
+      }
+
+      .meta-note {
+        margin-top: 8px;
+        color: #6b7280;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>${title}</h1>
+      <p class="topic">${topicCopy}</p>
+      <div class="chips">
+        <span class="chip">Length: ${escapeHtml(lengthLabel)}</span>
+        ${readingChip}
+        ${publishChip}
+      </div>
+    </header>
+    <main>
+      ${description}
+      ${contentHtml}
+    </main>
+    <footer class="preview-meta">
+      <p>
+        This preview is generated for review only. Share the link cautiously; it is secured by the approval token.
+      </p>
+      ${updatedNote}
+    </footer>
+  </body>
+</html>`;
+}
+
+function renderContentBlocks(payload: PageArticleCreatePayload): string {
+  const blocks = Array.isArray(payload.data?.content) ? payload.data.content : [];
+
+  if (!blocks.length) {
+    return '<p class="empty">No content blocks generated yet.</p>';
+  }
+
+  const parts = blocks
+    .map((block) => {
+      if (!block || typeof block !== "object") {
+        return "";
+      }
+
+      const component = (block as Record<string, unknown>).__component;
+
+      if (component === "story.paragraph") {
+        const text = typeof (block as any).text === "string" ? (block as any).text : "";
+        if (!text.trim()) {
+          return "";
+        }
+        return `<p>${escapeHtml(text)}</p>`;
+      }
+
+      if (component === "story.quote") {
+        const quoteText = typeof (block as any).text === "string" ? (block as any).text : "";
+        if (!quoteText.trim()) {
+          return "";
+        }
+        const author = typeof (block as any).author === "string" ? (block as any).author.trim() : "";
+        const attribution = typeof (block as any).attribution === "string" ? (block as any).attribution.trim() : "";
+        let footer = "";
+        if (author) {
+          const details = attribution ? `${escapeHtml(author)}, ${escapeHtml(attribution)}` : escapeHtml(author);
+          footer = `<footer>— ${details}</footer>`;
+        }
+        return `<blockquote><p>${escapeHtml(quoteText)}</p>${footer}</blockquote>`;
+      }
+
+      return "";
+    })
+    .filter((entry) => entry.length > 0);
+
+  if (!parts.length) {
+    return '<p class="empty">No readable content available.</p>';
+  }
+
+  return parts.join("\n");
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function formatLengthPreset(preset: LengthPreset): string {
+  const map: Record<LengthPreset, string> = {
+    short: "Short",
+    medium: "Medium",
+    detailed: "Detailed",
+  };
+
+  return map[preset] ?? preset;
+}
 
 const port = Number(process.env.PORT ?? 4000);
 

@@ -1,4 +1,5 @@
 import { Agent } from "../agents/Agent";
+import { ArticleQAAgent } from "../agents/ArticleQAAgent";
 import { StrapiClient } from "../strapi/StrapiClient";
 import {
   Author,
@@ -23,7 +24,7 @@ interface CrewRunOptions {
   lengthPreset?: LengthPreset;
 }
 
-export type ProgressStage = "planner" | "writer" | "seo" | "strapi";
+export type ProgressStage = "planner" | "writer" | "qa" | "seo" | "strapi";
 
 export type ProgressStatus = "started" | "completed" | "error";
 
@@ -153,6 +154,7 @@ export class ArticleCrew {
       },
       ArticleWriterOutput
     >,
+    private readonly qaAgent: ArticleQAAgent,
     private readonly seoAgent: Agent<
       {
         topic: string;
@@ -217,6 +219,23 @@ export class ArticleCrew {
           (block) => block.__component === "story.quote"
         ).length,
         usedRepair: Boolean(result.usedRepair),
+        lengthPreset,
+      })
+    );
+
+    await this.executeStage(
+      "qa",
+      () =>
+        this.qaAgent.run({
+          topic: normalizedTopic,
+          contentBlocks: writerResult.contentBlocks,
+          lengthPreset,
+        }),
+      reporter,
+      (result) => ({
+        paragraphs: result.paragraphCount,
+        quotes: result.quoteCount,
+        sentences: result.sentenceCountRange,
         lengthPreset,
       })
     );

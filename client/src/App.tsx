@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
+import { TelegramControlPanel } from "./TelegramControlPanel";
 
-type StageName = "planner" | "writer" | "seo" | "strapi";
+type StageName = "planner" | "writer" | "qa" | "seo" | "strapi";
 
 type StageStatus = "pending" | "started" | "completed" | "error";
 
@@ -148,6 +149,11 @@ function App() {
         description: "Writes devotional paragraphs and quote blocks.",
       },
       {
+        key: "qa",
+        label: "Quality review",
+        description: "Validates structure, quote count, and paragraph depth.",
+      },
+      {
         key: "seo",
         label: "SEO metadata",
         description: "Generates slug and metadata for discoverability.",
@@ -165,6 +171,7 @@ function App() {
     const defaults: Record<StageName, StageStatus> = {
       planner: "pending",
       writer: "pending",
+      qa: "pending",
       seo: "pending",
       strapi: "pending",
     };
@@ -466,7 +473,12 @@ function App() {
     if (message.event === "metadata") {
       const info = message.data as { runId?: string } | null;
       if (info?.runId) {
-        setRunId(info.runId);
+        setRunId((prev) => {
+          if (prev && prev !== info.runId) {
+            return prev;
+          }
+          return info.runId ?? prev;
+        });
       }
       return false;
     }
@@ -474,6 +486,12 @@ function App() {
     if (message.event === "stage") {
       const eventData = message.data as StageEvent;
       if (eventData?.stage && eventData?.status) {
+        if (eventData.runId && runId && eventData.runId !== runId) {
+          console.debug(
+            `[SSE] Ignoring stage ${eventData.stage} for stale run ${eventData.runId}`
+          );
+          return false;
+        }
         console.debug(
           `[SSE] Stage ${eventData.stage} -> ${eventData.status}`,
           eventData.data ?? ""
@@ -492,21 +510,36 @@ function App() {
         success?: boolean;
       };
 
+      if (data.runId && runId && data.runId !== runId) {
+        console.debug("[SSE] Ignoring completion for stale run", data.runId);
+        return true;
+      }
+
       console.debug("[SSE] Complete event received", data);
 
       if (data.runId) {
-        setRunId((prev) => prev ?? data.runId ?? null);
+        setRunId((prev) => {
+          if (prev && prev !== data.runId) {
+            return prev;
+          }
+          return data.runId ?? prev;
+        });
       }
 
       if (data?.success && data.payload) {
-        setResult({
-          success: true,
-          articleId: data.articleId ?? null,
-          slug: data.slug ?? "",
-          payload: data.payload,
-          strapiResponse: data.strapiResponse,
-          published: Boolean(data.published),
-          runId: data.runId,
+        setResult((prev) => {
+          if (data.runId && runId && data.runId !== runId) {
+            return prev;
+          }
+          return {
+            success: true,
+            articleId: data.articleId ?? null,
+            slug: data.slug ?? "",
+            payload: data.payload,
+            strapiResponse: data.strapiResponse,
+            published: Boolean(data.published),
+            runId: data.runId,
+          };
         });
       }
       return true;
@@ -514,8 +547,17 @@ function App() {
 
     if (message.event === "error") {
       const errorData = message.data as { message?: string; runId?: string } | null;
+      if (errorData?.runId && runId && errorData.runId !== runId) {
+        console.debug("[SSE] Ignoring error for stale run", errorData.runId);
+        return true;
+      }
       if (errorData?.runId) {
-        setRunId((prev) => prev ?? errorData.runId ?? null);
+        setRunId((prev) => {
+          if (prev && prev !== errorData.runId) {
+            return prev;
+          }
+          return errorData.runId ?? prev;
+        });
       }
       console.error("[SSE] Error event", errorData);
       setError(errorData?.message ?? "Failed to generate article");
@@ -862,6 +904,8 @@ function App() {
         </section>
 
         {renderPreview()}
+
+        <TelegramControlPanel apiBaseUrl={apiBaseUrl} />
       </form>
     </div>
   );
